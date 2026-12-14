@@ -9,111 +9,160 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 
+import appearance as style
+
+
 class SoftButton(tk.Canvas):
-    def __init__(self, parent, text="", command=None, primary=False, width=None, height=36, **kw):
+    """Shared control surface. Keep the full label even for icon-only actions."""
+
+    def __init__(
+        self,
+        parent,
+        text="",
+        command=None,
+        primary=False,
+        width=None,
+        height=36,
+        icon="",
+        variant="outline",
+        icon_only=False,
+        chevron=False,
+        **kw,
+    ):
+        self.icon = icon
         self.label = text
         self.command = command
         self.primary = primary
-        self.disabled = False
-        self.hover = False
-        self.scale = float(parent.tk.call("tk", "scaling")) / (96 / 72)
+        self.variant = variant
+        self.icon_only = icon_only
+        self.chevron = chevron
+        self.disabled = self.hover = self.pressed = False
+        self.tint = 0.0
+        self.scale = s = float(parent.tk.call("tk", "scaling")) / (96 / 72)
+        self.face = tkfont.Font(parent, font=(style.FONT, 10))
+        space = 22 + 22 * bool(icon) + 17 * chevron
         self._width = (
-            int(width * self.scale)
+            round(width * s)
             if width
-            else max(
-                int(72 * self.scale),
-                tkfont.Font(parent, font=("Microsoft YaHei UI", 10)).measure(text)
-                + int(28 * self.scale),
-            )
+            else max(round(70 * s), self.face.measure(text) + round(space * s))
         )
         super().__init__(
             parent,
             width=self._width,
-            height=int(height * self.scale),
-            bg=parent.cget("background") if isinstance(parent, (tk.Frame, tk.Tk)) else "#ffffff",
+            height=round(height * s),
+            bg=(
+                parent.cget("background")
+                if isinstance(parent, (tk.Frame, tk.Tk, tk.Toplevel))
+                else style.PAPER
+            ),
             highlightthickness=0,
             bd=0,
             takefocus=True,
             **kw,
         )
-        self.bind("<Configure>", lambda e: self.draw())
+        self.transition = style.Transition(self)
+        for event in ("<Configure>", "<FocusIn>", "<FocusOut>"):
+            self.bind(event, lambda e: self.draw())
         self.bind("<Enter>", lambda e: self._hover(True))
         self.bind("<Leave>", lambda e: self._hover(False))
-        self.bind("<ButtonRelease-1>", lambda e: self.invoke())
-        self.bind("<Button-1>", lambda e: self.focus_set())
-        self.bind("<Return>", lambda e: self.invoke())
-        self.bind("<space>", lambda e: self.invoke())
-        self.bind("<FocusIn>", lambda e: self.draw())
-        self.bind("<FocusOut>", lambda e: self.draw())
+        self.bind("<Button-1>", self._press)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Return>", self._key)
+        self.bind("<space>", self._key)
         self.draw()
+
+    def destroy(self):
+        self.command = None
+        super().destroy()
+
+    def _key(self, event):
+        self.invoke()
+        return "break"
+
+    def _press(self, event):
+        if not self.disabled:
+            self.focus_set()
+            self.pressed = True
+            self.draw()
+
+    def _release(self, event):
+        pressed, self.pressed = self.pressed, False
+        self.draw()
+        if pressed and 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height():
+            self.invoke()
 
     def _hover(self, value):
         self.hover = value
-        self.draw()
+        if self.disabled:
+            return
+        start = self.tint
+
+        def paint(t):
+            self.tint = start + (float(value) - start) * t
+            self.draw()
+
+        self.transition.run(105, paint)
 
     def draw(self):
         self.delete("all")
         w = self.winfo_width() if self.winfo_width() > 1 else self._width
         h = self.winfo_height() if self.winfo_height() > 1 else int(super().cget("height"))
-        r = int(10 * self.scale)
-        fill = (
-            ("#c5d6ed" if self.disabled else "#0066df" if self.hover else "#007aff")
-            if self.primary
-            else ("#f3f3f5" if self.disabled else "#e8e9ee" if self.hover else "#f0f1f5")
-        )
-        points = [
-            r,
-            1,
-            w - r,
-            1,
-            w - 1,
-            1,
-            w - 1,
-            r,
-            w - 1,
-            h - r,
-            w - 1,
-            h - 1,
-            w - r,
-            h - 1,
-            r,
-            h - 1,
-            1,
-            h - 1,
-            1,
-            h - r,
-            1,
-            r,
-            1,
-            1,
-        ]
-        self.create_polygon(
-            points,
-            smooth=True,
-            splinesteps=24,
-            fill=fill,
-            outline="#8bb7ed" if self.focus_get() == self else fill,
-        )
-        self.create_text(
-            w / 2,
-            h / 2,
-            text=self.label,
-            fill="#ffffff" if self.primary else "#a0a2aa" if self.disabled else "#25272d",
-            font=("Microsoft YaHei UI", 10),
-        )
-        self.configure(cursor="arrow" if self.disabled else "hand2")
+        s = self.scale
+        ghost = self.variant in ("ghost", "link", "subtle")
+        if self.primary:
+            bg, over, down, fg = style.ACTION, "#065DC8", "#0754B6", style.PAPER
+        else:
+            bg = self.cget("bg") if ghost else style.PAPER
+            over, down = ("#E7EBF1" if ghost else "#F2F5F9"), style.PICKED
+            fg = {"link": style.BLUE, "subtle": style.MUTED}.get(self.variant, style.INK)
+        fill = down if self.pressed and self.hover else style.blend(bg, over, self.tint)
+        if self.disabled:
+            fg = style.PAPER if self.primary else "#969DA8"
+            fill = "#86B5EC" if self.primary else bg
+        focused = self.focus_get() == self and not self.disabled and not self.hover
+        edge = "#75A9EF" if focused else ("" if self.primary or ghost else style.LINE)
+        radius = round(7 * s)
+        if not ghost or fill.lower() != bg.lower() or focused:
+            style.plate(
+                self,
+                "surface",
+                (0, 1, w, h - 1),
+                radius,
+                fill,
+                edge,
+                shadow=not ghost and not self.primary,
+                side=self.variant,
+            )
+        label = "" if self.icon_only else self.label
+        content = self.face.measure(label)
+        leading = round((22 if label else 16) * s) if self.icon else 0
+        trailing = round(17 * s) if self.chevron else 0
+        x = (w - content - leading - trailing) / 2
+        y = round(h / 2 - 0.5)
+        if self.icon:
+            self.create_image(x + 8 * s, y, image=style.icon(self, self.icon, fg))
+        if label:
+            self.create_text(x + leading + content / 2, y, text=label, fill=fg, font=self.face)
+        if self.chevron:
+            self.create_image(w - x - 6 * s, y, image=style.icon(self, "down", fg, 13))
+        super().configure(cursor="arrow" if self.disabled else "hand2", takefocus=not self.disabled)
 
     def invoke(self):
         if not self.disabled and self.command:
             return self.command()
 
     def state(self, states):
+        was_disabled = self.disabled
         for state in states:
             if state == "disabled":
                 self.disabled = True
             elif state == "!disabled":
                 self.disabled = False
-        self.draw()
+        if was_disabled != self.disabled:
+            self.transition.cancel()
+            self.pressed = False
+            self.tint = float(self.hover and not self.disabled)
+            self.draw()
 
     def configure(self, cnf=None, **kw):
         redraw = "text" in kw or "state" in kw

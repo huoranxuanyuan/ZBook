@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Multi-source cover search. Book metadata first; image-search candidates stay labelled."""
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
+from cover_limits import ThreadPoolExecutor
+import cover_limits
 from dataclasses import dataclass, asdict, field
 from html import unescape
 from html.parser import HTMLParser
@@ -22,9 +24,7 @@ from safe_image import open_image, NETWORK_FORMATS
 CACHE = DATA / "covers"
 LOG = logging.getLogger(__name__)
 _NETWORK = threading.local()
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
-}
+HEADERS = {"User-Agent": cover_limits.AGENT}
 
 
 @dataclass
@@ -39,6 +39,7 @@ class Cover:
     author: str = ""
     match: str = "图片候选，作者待核对"
     score: float = 0
+    page: int = 0
 
 
 @dataclass
@@ -64,7 +65,7 @@ def _get(url, params=None):
             )
             break
         except requests.Timeout, requests.ConnectionError:
-            if attempt:
+            if attempt or cover_limits.batch():
                 raise
             LOG.info("来源连接临时失败，重试一次")
     charset = re.search(r'charset=["\']?([\w-]+)', r.content[:3000].decode("ascii", "ignore"), re.I)
@@ -87,6 +88,8 @@ def _fetch(url, referer):
             scheme="https",
             netloc=target.hostname if ":" not in target.hostname else f"[{target.hostname}]",
         ).geturl()
+    if target.hostname == "uploads.mangadex.org":
+        return safe_network.get(url, max_bytes=10_000_000, budget=12).content
     headers = HEADERS.copy()
     try:
         origin = safe_network.public_url(referer)
@@ -565,6 +568,8 @@ def _cache_row(row):
             try:
                 raw = _fetch(url, row.get("source") or "https://www.bing.com/")
             except requests.Timeout, requests.ConnectionError:
+                if cover_limits.batch():
+                    raise
                 raw = _fetch(url, row.get("source") or "https://www.bing.com/")
             with open_image(BytesIO(raw), formats=NETWORK_FORMATS) as im:
                 if im.width * im.height > 28_000_000:
@@ -573,8 +578,8 @@ def _cache_row(row):
                 w, h = ImageOps.exif_transpose(im).size
                 if (
                     w < 90
-                    or h < 120
-                    or not 0.38 <= w / h <= 0.96
+                    or h < (90 if row.get("allow_wide") else 120)
+                    or not 0.38 <= w / h <= (3.0 if row.get("allow_wide") else 0.96)
                     or im.format not in ("JPEG", "PNG", "WEBP")
                 ):
                     continue
@@ -594,7 +599,7 @@ def _cache_row(row):
                     best_raw = raw
                     best_format = im.format
         except Exception as exc:
-            LOG.info("%s 图片失败 %s: %s", row.get("provider"), type(exc).__name__, exc)
+            LOG.info("%s 图片失败 %s", row.get("provider"), type(exc).__name__)
     if best:
         ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}[best_format]
         path = CACHE / (hashlib.sha256(best_raw).hexdigest() + ext)
@@ -677,49 +682,75 @@ def _search_details(title, author="", refresh=False, progress=None, deep_search=
     diagnostics = []
     rows = []
     successes = 0
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        pending = {
-            pool.submit(_source_task, fn, title, author): name for name, fn in PROVIDERS.items()
-        }
-        for future in as_completed(pending):
-            name = pending[future]
-            try:
-                found = future.result()
-                rows.extend(found)
-                successes += 1
-                status = f"{name}：返回 {len(found)} 条"
-            except Exception as exc:
-                if isinstance(exc, requests.HTTPError):
-                    detail = (
-                        f"站点返回 HTTP {exc.response.status_code}"
-                        if exc.response is not None
-                        else "站点请求失败"
-                    )
-                elif isinstance(exc, requests.exceptions.JSONDecodeError):
-                    detail = "站点未返回有效数据，可能正在验证或限流"
-                elif isinstance(exc, requests.Timeout):
-                    detail = "连接超时"
-                elif isinstance(exc, requests.ConnectionError):
-                    detail = "网络连接失败"
-                else:
-                    detail = str(exc)[:70] if isinstance(exc, ValueError) else type(exc).__name__
-                status = f"{name}：{detail}，暂不可用"
-                LOG.info("%s %s", status, exc)
-            diagnostics.append(status)
-            progress(status)
+    images = []
+    attempted = set()
+    priority = ("番茄小说", "QQ 阅读", "阅评说（书评站）", "爱下电子书（目录站）")
+    groups = [list(PROVIDERS.items())]
+    if cover_limits.batch():
+        groups = [
+            [pair for pair in groups[0] if (pair[0] in priority) == primary]
+            for primary in (True, False)
+        ]
+    for group, providers in enumerate(groups):
+        if not providers:
+            continue
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            pending = {pool.submit(_source_task, fn, title, author): name for name, fn in providers}
+            for future in as_completed(pending):
+                name = pending[future]
+                try:
+                    found = future.result()
+                    rows.extend(found)
+                    successes += 1
+                    status = f"{name}：返回 {len(found)} 条"
+                except Exception as exc:
+                    if isinstance(exc, requests.HTTPError):
+                        detail = (
+                            f"站点返回 HTTP {exc.response.status_code}"
+                            if exc.response is not None
+                            else "站点请求失败"
+                        )
+                    elif isinstance(exc, requests.exceptions.JSONDecodeError):
+                        detail = "站点未返回有效数据，可能正在验证或限流"
+                    elif isinstance(exc, requests.Timeout):
+                        detail = "连接超时"
+                    elif isinstance(exc, requests.ConnectionError):
+                        detail = "网络连接失败"
+                    else:
+                        detail = (
+                            str(exc)[:70] if isinstance(exc, ValueError) else type(exc).__name__
+                        )
+                    status = f"{name}：{detail}，暂不可用"
+                    LOG.info("%s %s", status, exc)
+                diagnostics.append(status)
+                progress(status)
+        if group + 1 < len(groups):
+            verified = [r for r in rank_rows(rows, title, author) if r["match"] == "书名、作者匹配"]
+            for item in verified:
+                attempted.add(item["url"])
+                best = _cache_row(item)
+                if best:
+                    images.append(best)
+                    break
+            if images:
+                break
     ranked = rank_rows(rows, title, author)
-    progress(f"正在下载并检查 {len(ranked)} 张候选封面…")
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        images = [x for x in pool.map(_cache_row, ranked) if x]
+    if not images:
+        downloads = [item for item in ranked if item["url"] not in attempted]
+        progress(f"正在下载并检查 {len(downloads)} 张候选封面…")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            images = [x for x in pool.map(_cache_row, downloads) if x]
     for provider in dict.fromkeys(list(PROVIDERS) + [row.get("provider", "") for row in ranked]):
         expected = sum(1 for row in ranked if row.get("provider") == provider)
         obtained = sum(1 for image in images if image.provider == provider)
         if expected:
             diagnostics.append(f"{provider}：匹配 {expected}，图片可用 {obtained}")
     images = deduplicate(images)
-    if deep_search or not images:
+    if not cover_limits.batch() and (deep_search or not images):
         for engine in ("Google 图片", "百度图片"):
-            if engine not in PROVIDERS:
+            if engine not in PROVIDERS or cover_limits.paused(
+                "google.com" if engine == "Google 图片" else "baidu.com"
+            ):
                 continue
             progress(f"正在用{engine}补充封面…")
             try:
@@ -775,6 +806,7 @@ def first_matching_cover(candidates, title, author=""):
     )
 
 
+@cover_limits.guarded
 def search_details(title, author="", refresh=False, progress=None, deep_search=False):
     root = CACHE.parent.parent if CACHE.parent.name == "data" else CACHE.parent
     maintenance = create_maintenance(root, CACHE, kind="cover-search")

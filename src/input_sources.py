@@ -13,7 +13,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from document_worker import MAX_CHARS, MAX_LINES, MAX_PAGES, read_isolated
 
-SUPPORTED_SUFFIXES = frozenset((".txt", ".docx", ".doc", ".rtf", ".pdf"))
+SUPPORTED_SUFFIXES = frozenset((".txt", ".docx", ".doc", ".rtf", ".pdf", ".epub", ".mobi"))
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
@@ -24,6 +24,7 @@ class DocumentText:
     headings: dict[int, int] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     title_hint: str = ""
+    pictures: dict[str, str] = field(default_factory=dict)
 
 
 def source_files(values):
@@ -44,7 +45,7 @@ def _enabled(element):
     )
 
 
-def _visible_text(node, visibility, references):
+def _visible_text(node, visibility, references, image=None):
     base, defaults, toggles = visibility
     style = _attr(node.find(W + "pPr/" + W + "pStyle"), "val", defaults.get("paragraph", ""))
     paragraph_hidden = base ^ toggles.get(style, False)
@@ -73,7 +74,10 @@ def _visible_text(node, visibility, references):
             )
             if hidden:
                 return
-        if item.tag == W + "t":
+        if image and item.tag.endswith(("}blip", "}imagedata")):
+            rel = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+            parts.append(image(item.get(rel + "embed") or item.get(rel + "id")))
+        elif item.tag == W + "t":
             parts.append(item.text or "")
         elif item.tag == W + "tab":
             parts.append("\t")
@@ -167,6 +171,42 @@ def _read_docx(path, limit):
             info = package.getinfo("word/document.xml")
             levels, visibility = _word_styles(package)
             references = set()
+            import posixpath, uuid
+
+            pictures = {}
+            paths = {}
+            rel_file = "word/_rels/document.xml.rels"
+            if rel_file in package.namelist() and package.getinfo(rel_file).file_size < 4000000:
+                for rel in ET.fromstring(package.read(rel_file)):
+                    if (
+                        rel.get("Type", "").endswith("/image")
+                        and rel.get("TargetMode") != "External"
+                    ):
+                        name = posixpath.normpath(
+                            posixpath.join("word", rel.get("Target", ""))
+                        ).lstrip("/")
+                        if name.startswith("word/media/") and name in package.NameToInfo:
+                            paths[rel.get("Id")] = name
+            used = {}
+
+            def image(rid):
+                if not rid or rid not in paths:
+                    warnings.append("Word 引用外部或缺失的插图，已保留位置提示")
+                    return "〔插图未嵌入〕"
+                name = paths[rid]
+                if name not in used:
+                    size = package.getinfo(name).file_size
+                    if (
+                        size > 32 * 1024**2
+                        or len(used) >= 3000
+                        or sum(used.values()) + size > 512 * 1024**2
+                    ):
+                        raise ValueError("Word 插图过大或数量过多，请拆分后导入")
+                    used[name] = size
+                token = "〔插图·" + uuid.uuid4().hex + "〕"
+                pictures[token] = name
+                return "\n" + token + "\n"
+
             length = 0
             skipped_toc = False
             with package.open(info) as stream:
@@ -175,7 +215,9 @@ def _read_docx(path, limit):
                         continue
                     style = paragraph.find(W + "pPr/" + W + "pStyle")
                     style = style.get(W + "val", "") if style is not None else ""
-                    content = _visible_text(paragraph, visibility, references).replace("\r", "\n")
+                    content = _visible_text(paragraph, visibility, references, image).replace(
+                        "\r", "\n"
+                    )
                     if re.fullmatch(r"(?:TOC|目录)\s*(?:[1-9]|Heading)", style, re.I):
                         skipped_toc = True
                         paragraph.clear()
@@ -237,7 +279,7 @@ def _read_docx(path, limit):
         match = re.search(r"(?m)^\s*《([^》\n]{1,100})》\s*$", text[:4000])
         if match:
             title = match[1]
-    return DocumentText(text, "Word DOCX", headings, warnings, title.strip("《》"))
+    return DocumentText(text, "Word DOCX", headings, warnings, title.strip("《》"), pictures)
 
 
 def _fields_to_text(text):
@@ -471,6 +513,12 @@ def _read_pdf(path, limit):
                             margins.add(signature)
                     if clean_lines:
                         blocks.append(dict(bbox=block["bbox"], lines=clean_lines))
+                if (
+                    blocks
+                    and page.get_images()
+                    and "PDF 文本模式未包含页内插图，请核对图文内容" not in warnings
+                ):
+                    warnings.append("PDF 文本模式未包含页内插图，请核对图文内容")
                 if not blocks and page.get_images():
                     if index == 0:
                         warnings.append(
@@ -506,7 +554,14 @@ def _read_pdf(path, limit):
             origin = min(line["bbox"][0] for line in block["lines"])
             for item in block["lines"]:
                 text = item["text"]
-                if item["margin"] in repeated and item["size"] <= body_size * 1.1:
+                from core import heading_kind
+
+                if (
+                    item["margin"] in repeated
+                    and item["size"] <= body_size * 1.1
+                    and not heading_kind(text, "自动（中文 / 英文）")
+                    and not re.match(r"^(?:chapter|part|volume)\s+\w+", text, re.I)
+                ):
                     removed += 1
                     continue
                 level = toc.get(text)

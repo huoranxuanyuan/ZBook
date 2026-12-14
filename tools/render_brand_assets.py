@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import shutil
+import struct
 from pathlib import Path
 
 import pymupdf
@@ -45,6 +46,31 @@ def desktop_svg(background, embedded):
     )
 
 
+def optical_icons(out):
+    """Keep the ten native frames. Fit the small Z and paper fold to the pixel grid."""
+    svg = (out / "app-small.svg").read_text(encoding="utf-8")
+    for size in (16, 20, 24, 32, 40, 48):
+        source = svg
+        if size >= 32:
+            source = source.replace(
+                "</g>",
+                '<path d="M2.12 11.52Q4.88 8.98 7.06 12.4Q5.31 10.96 2.12 11.52Z" fill="#C79858"/></g>',
+            )
+        svg_png(source, size).save(out / f"app-{size}.png")
+    sizes = [s for s in SIZES if s <= 256]
+    offset = 6 + 16 * len(sizes)
+    directory = bytearray(struct.pack("<HHH", 0, 1, len(sizes)))
+    frames = bytearray()
+    for size in sizes:
+        data = (out / f"app-{size}.png").read_bytes()
+        directory.extend(
+            struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(data), offset)
+        )
+        frames.extend(data)
+        offset += len(data)
+    (out / "zbook.ico").write_bytes(directory + frames)
+
+
 def export(out):
     out.mkdir(parents=True, exist_ok=True)
     masters = [
@@ -63,6 +89,7 @@ def export(out):
     with Image.open(out / "zbook.ico") as ico:
         for n, _ in sorted(ico.ico.sizes()):
             ico.ico.getimage((n, n)).convert("RGBA").save(out / f"app-{n}.png")
+    optical_icons(out)
     with Image.open(out / "app-1024.png") as master:
         master.resize((512, 512), Image.Resampling.LANCZOS).save(out / "app-512.png")
         tile_alpha = master.getchannel("A")
@@ -93,7 +120,7 @@ def export(out):
         "design": "C / 纸页入屏 · 原案杏",
         "sizes": SIZES,
         "mark_sizes": MARK_SIZES,
-        "micro_sizes": [16, 20],
+        "micro_sizes": [16, 20, 24],
         "files": {
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()
             for p in sorted(out.iterdir())

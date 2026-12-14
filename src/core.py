@@ -15,6 +15,18 @@ ENCODINGS = ("自动", "utf-8", "gb18030", "big5", "utf-16", "utf-16le", "utf-16
 
 NUM = r"0-9０-９零〇○一二三四五六七八九十百千万亿两壹贰叁肆伍陆柒捌玖拾佰仟"
 NUMBERED = re.compile(rf"^第\s*[{NUM}]+\s*([章回节卷集部篇])(?:\s*.*)?$")
+
+
+def instalment(title):
+    part = re.search(
+        r"(?:[（(\[【 ]|^|(?<=[章回节]))(上|中|下|[一二三四五六七八九十\d]+)(?:篇|部|集)?[）)\]】 ]*$",
+        title,
+    )
+    if not part:
+        part = re.search(r"([上中下])(?:篇|部|集)$", title)
+    return part[1] if part else None
+
+
 CHAPTER_MARKER = re.compile(rf"第\s*([{NUM}]+)\s*([章回节])")
 ENGLISH = re.compile(r"^(chapter|part|volume|book)\s+(?:\d+|[IVXLCDM]+)\b.*$", re.I)
 SPECIAL = re.compile(
@@ -32,6 +44,7 @@ class Metadata:
     source: str = "文件名"
     confidence: str = "明确"
     notes: list[str] = field(default_factory=list)
+    author_source: str = ""
 
 
 @dataclass
@@ -51,16 +64,31 @@ class ParsedBook:
     characters: int
     warnings: list[str] = field(default_factory=list)
     shared_patterns: list[str] | None = None
+    pictures: dict[str, str] = field(default_factory=dict)
+    media_source: str = ""
+    language: str = "zh-CN"
+
+
+def chapter_totals(book):
+    """Use the same units in the queue, preview and conversion report."""
+    chapters = sections = 0
+    for chapter in book.chapters:
+        if chapter.kind != "chapter":
+            continue
+        marker = CHAPTER_MARKER.match(chapter.title) if chapter.level > 1 else None
+        if marker and marker[2] == "节":
+            sections += 1
+        else:
+            chapters += 1
+    if chapters:
+        return chapters, sections
+    if sections:
+        return sections, 0
+    return int(bool(book.chapters) and not any(c.kind == "volume" for c in book.chapters)), 0
 
 
 def count_chapters(book):
-    """Count reading chapters, excluding volume nodes and implicit front matter."""
-    count = sum(chapter.kind == "chapter" for chapter in book.chapters)
-    if count:
-        return count
-    return int(
-        bool(book.chapters) and not any(chapter.kind == "volume" for chapter in book.chapters)
-    )
+    return chapter_totals(book)[0]
 
 
 @dataclass
@@ -81,6 +109,19 @@ class BookJob:
     chapter_count: int = 0
     chapter_titles: dict[str, str] = field(default_factory=dict)
     preview_patterns: list[str] | None = None
+    kind: str = "novel"
+    cover_page: int = 1
+    direction: str = "ltr"
+    device: str = "leaf5"
+    merge_folders: bool = False
+    sources: list[str] = field(default_factory=list)
+    section_order: list[str] = field(default_factory=list)
+    section_rule: str = "clean"
+    recovered: list[int] = field(default_factory=list)
+    body_lines: list[int] = field(default_factory=list)
+    supplements: dict[str, list[list[str]]] = field(default_factory=dict)
+    pinned_page: str = ""
+    author_source: str = ""
 
     def to_dict(self):
         return asdict(self)
@@ -98,6 +139,40 @@ def _clean_edition(value):
     return re.sub(r"[（(【\[].*?[）)】\]]", replace, value).strip(" _-\t")
 
 
+def opening_credit(title, header):
+    """Read a byline only from front matter, never from later chapters."""
+    area = re.split(rf"(?m)^[ \t\u3000]*第\s*[{NUM}]+\s*[章回卷集节]", header[:8000], maxsplit=1)[0]
+    hm = re.search(
+        r"(?im)(?:^|[ \t\u3000]|^《[^》\r\n]{1,100}》)(?:作[ \t\u3000]*者|著者|原著|author)[ \t\u3000]*[:：][ \t\u3000]*([^\r\n]{1,100})",
+        area,
+    )
+    if hm:
+        name = re.split(r"[,，;；|][ \t]*(?:字数|状态|类型|类别|简介|来源|网址)[ \t]*[:：]", hm[1])[
+            0
+        ].strip()
+        return re.sub(r"[ \t\u3000]+著$", "", name)
+    for text in area.splitlines()[:12]:
+        text = text.strip()
+        if not text or text.strip("《》") == title:
+            continue
+        match = re.fullmatch(
+            r"(?:《"
+            + re.escape(title)
+            + r"》|"
+            + re.escape(title)
+            + r")[ \t\u3000]+(.{1,30})[ \t\u3000]+著",
+            text,
+        )
+        if match:
+            return match[1].strip()
+        match = re.fullmatch(r"([^\s，。！？：:；、]{1,24})[ \t\u3000]+(?:著|著作|原著)", text)
+        if match:
+            return match[1]
+        if len(text) > 50 or re.search(r"[。！？]", text):
+            break
+    return ""
+
+
 def parse_metadata(filename, header=""):
     stem = Path(filename).stem.strip()
     notes = []
@@ -107,6 +182,7 @@ def parse_metadata(filename, header=""):
     explicit = re.search(r"(?:作者|作\s*者)\s*[:：]\s*(.+)$", stem)
     author = ""
     body = stem
+    guessed_pair = False
     if explicit:
         author = _clean_edition(explicit.group(1)).strip(" 《》")
         body = stem[: explicit.start()].rstrip()
@@ -129,7 +205,7 @@ def parse_metadata(filename, header=""):
         sep = re.fullmatch(r"(.+?)\s+(?:-|—|–)\s+([^\s]{1,30})", title)
         if sep and not author:
             title, author = sep.groups()
-            notes.append("按“书名 - 作者”识别，请核对")
+            guessed_pair = True
     confidence = "明确"
     if not author and remainder and len(remainder) <= 24:
         author = remainder
@@ -143,37 +219,18 @@ def parse_metadata(filename, header=""):
             confidence = "待核对"
             notes.append("按版本标记后的尾部识别作者，请核对")
     title = re.sub(r"(?:精校板|精校版|校对版|精校全本|校对全本)$", "", title).strip()
-    header_area = re.split(rf"(?m)^[ \t\u3000]*第\s*[{NUM}]+\s*[章回卷集]", header, maxsplit=1)[0][
-        :8000
-    ]
-    hm = re.search(
-        r"(?m)(?:^|[ \t\u3000])(?:作者|作[ \t]*者)[ \t]*[:：][ \t]*([^\r\n]{1,100})", header_area
-    )
-    header_author = ""
-    if hm:
-        header_author = re.split(
-            r"[,，;；|][ \t]*(?:字数|状态|类型|类别|简介|来源|网址)[ \t]*[:：]", hm.group(1)
-        )[0].strip()
-        header_author = re.sub(r"[ \t]+著$", "", header_author)
+    header_author = opening_credit(title, header)
     from_header = False
-    if not author and hm:
+    if header_author and (not author or guessed_pair or confidence == "待核对"):
         author = header_author
         from_header = True
         notes.append("作者来自正文开头")
+    elif guessed_pair:
+        notes.append("按“书名 - 作者”识别，请核对")
     if not author:
-        author_line = re.search(
-            r"(?m)^[ \t\u3000]*(?:《"
-            + re.escape(title)
-            + r"》|"
-            + re.escape(title)
-            + r")[ \t]+([^\r\n]{1,30})[ \t]+著[ \t]*$",
-            header_area,
-        )
-        if author_line:
-            author = author_line.group(1).strip()
-            from_header = True
-            notes.append("作者来自正文“书名 作者 著”")
-    if not author:
+        header_area = re.split(
+            rf"(?m)^[ \t\u3000]*第\s*[{NUM}]+\s*[章回卷集节]", header[:8000], maxsplit=1
+        )[0]
         lines = [line.strip() for line in header_area.splitlines() if line.strip()]
         for i, line in enumerate(lines[:-2]):
             if (
@@ -188,13 +245,13 @@ def parse_metadata(filename, header=""):
                 break
     if not author:
         confidence = "待核对"
-        notes.append("未识别作者，保留为空")
+        notes.append("未识别作者，可在“编辑信息”中补充")
     if not title:
         title = Path(filename).stem
         confidence = "待核对"
     if (
         explicit
-        and hm
+        and header_author
         and unicodedata.normalize("NFKC", author) != unicodedata.normalize("NFKC", header_author)
     ):
         notes.append("文件名作者与正文作者不同，保留文件名值，请核对")
@@ -205,6 +262,7 @@ def parse_metadata(filename, header=""):
         "文件名 / 正文头部" if from_header else "文件名",
         confidence,
         notes,
+        "book" if from_header else "explicit" if explicit else "",
     )
 
 
@@ -224,11 +282,33 @@ def decode_bytes(data, encoding="自动"):
             except UnicodeError:
                 pass
         raise ValueError("检测到空字节，无法可靠识别编码；请在设置中选择 UTF-16LE 或 UTF-16BE")
-    for enc in ("utf-8", "gb18030"):
+    try:
+        return data.decode("utf-8"), "utf-8"
+    except UnicodeError:
+        pass
+    # Big5 can be completely valid GB18030. Score a few windows, then decode once.
+    candidates = []
+    for enc in ("gb18030", "big5"):
         try:
-            return data.decode(enc), enc
+            text = data.decode(enc)
         except UnicodeError:
-            pass
+            continue
+        sample = text[:12000] + text[len(text) // 2 : len(text) // 2 + 3000] + text[-3000:]
+        common = "的一是不了我有他她这這个個们們你在到說说去和也上就人看时時要下出能好没沒后後会會都来來里裡又得很那但么麼为為着著自己風风第章卷回書书"
+        score = sum((2 if c in common else -6 if "\ue000" <= c <= "\uf8ff" else 0) for c in sample)
+        score += min(50, len(re.findall(rf"第[{NUM}]+[章回卷节節]", sample))) * 15
+        candidates.append((score, enc))
+    if candidates:
+        candidates.sort(reverse=True)
+        score, enc = candidates[0]
+        if (
+            len(candidates) > 1
+            and score == candidates[1][0]
+            and score <= 0
+            and data.decode("big5") != data.decode("gb18030")
+        ):
+            raise ValueError("Big5 和 GB18030 编码难以区分，请在设置中指定 TXT 编码")
+        return data.decode(enc), enc
     from charset_normalizer import from_bytes
 
     detected = from_bytes(data).best()
@@ -305,7 +385,7 @@ def heading_kind(text, rule, custom=None):
     if match:
         if match.group(1) in ("卷", "集", "部", "篇"):
             return None
-        if "。" in s.rstrip("。"):
+        if "。" in s.rstrip("。") or (s.endswith("。") and re.search(r"[章回节][^\s　:：]", s)):
             return None
         return "chapter"
     if "。" in s:
@@ -313,6 +393,11 @@ def heading_kind(text, rule, custom=None):
     match = ENGLISH.fullmatch(s)
     if match:
         return "chapter" if match.group(1).lower() == "chapter" else None
+    if re.fullmatch(
+        r"(?:间章|幕间|幕間|間章|終章|あとがき|プロローグ|エピローグ|序話|外伝|閑話|特別編)(?:[ \t　:：·（(].*)?",
+        s,
+    ) or re.fullmatch(rf"第\s*[{NUM}]+\s*(?:話|话|幕)(?:[ \t　:：·（(].*)?", s):
+        return "chapter"
     if SPECIAL.fullmatch(s):
         return "intro" if re.match(r"^(?:内容简介|作品简介|前言|序言)", s) else "chapter"
     if rule == "数字标题" and re.fullmatch(r"\d{1,5}(?:[.、：:]\s*|\s+).{1,55}", s):
@@ -397,10 +482,13 @@ def parse_text(
     custom_regex="",
     heading_levels=None,
     shared_patterns=None,
+    body_lines=(),
 ):
     # CRCRLF occurs in several real files. Normalize line boundaries, not wording.
     text = text.replace("\r\r\n", "\n").replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[\x00-\x08\x0b-\x1f]", "", text)
+    if not text.strip("\ufeff \t\n\r\u3000\u00a0").strip():
+        raise ValueError("源文件只有空白字符")
     custom = None
     if rule == "自定义正则":
         if not custom_regex.strip():
@@ -427,6 +515,14 @@ def parse_text(
         if kind is None and additions is not None and additions.matches(line):
             kind = "chapter"
         kinds.append(kind)
+    ignored = set(body_lines)
+    if rule == "自动（中文 / 英文）":
+        from review import prose_lines
+
+        ignored.update(n for n in prose_lines(lines, kinds) if n not in (heading_levels or {}))
+    for idx in ignored:
+        if 0 < idx <= len(kinds):
+            kinds[idx - 1] = None
     accepted_volumes = volume_boundaries(lines, kinds, heading_levels)
     for number, line in enumerate(lines, 1):
         kind = kinds[number - 1]
@@ -438,7 +534,7 @@ def parse_text(
             if custom is None and rule.startswith("自动")
             else None
         )
-        if line.strip().strip("《》") == metadata.title:
+        if number in ignored or line.strip().strip("《》") == metadata.title:
             hinted = None
         if hinted and not rejected_volume:
             kind = kind or "chapter"
@@ -453,6 +549,24 @@ def parse_text(
                 and next_marker
                 and current_marker.groups() == next_marker.groups()
             )
+            if same_marker:
+                # Keep matching running headers in prose, but separate named instalments.
+                parts = [instalment(name) for name in (current_title, stripped)]
+                if all(parts) and parts[0] != parts[1]:
+                    same_marker = False
+                elif current_marker.start() == next_marker.start() == 0 and any(
+                    s.strip() for s in content
+                ):
+                    old = current_title[current_marker.end() :].strip()
+                    suffix = stripped[next_marker.end() :]
+                    if (
+                        old
+                        and suffix.strip()
+                        and suffix[:1].isspace()
+                        and not suffix.strip().startswith(old)
+                        and not re.search(r"[，。；]", suffix)
+                    ):
+                        same_marker = False
             next_volume = volume_heading(stripped) if kind == "chapter" else None
             if same_marker and next_volume and next_volume["chapter"]:
                 current_volume = volume_heading(current_title)
@@ -488,6 +602,16 @@ def parse_text(
     if len(chapters) == 1 and chapters[0].kind == "intro":
         chapters[0].title = metadata.title
     chapters = automatic_volumes(chapters)
+    parent_level = None
+    for ch in chapters:
+        if ch.kind == "volume":
+            parent_level = None
+        elif ch.kind == "chapter":
+            if re.match(rf"^第\s*[{NUM}]+\s*节", ch.title):
+                if parent_level is not None:
+                    ch.level = parent_level + 1
+            else:
+                parent_level = ch.level
     warnings = []
     count = sum(c.kind == "chapter" for c in chapters)
     if count == 0:
@@ -503,6 +627,11 @@ def parse_text(
         len(text),
         warnings,
         additions.shared_patterns if additions else None,
+        language=(
+            "ja"
+            if len(re.findall(r"[ぁ-ヿ]", text[:10000])) >= 5
+            else ("zh-Hant" if encoding.lower() == "big5" else "zh-CN")
+        ),
     )
 
 
@@ -525,6 +654,8 @@ def read_book(
     title=None,
     author=None,
     shared_patterns=None,
+    recovered=(),
+    body_lines=(),
 ):
     path = Path(path)
     document = None
@@ -553,10 +684,14 @@ def read_book(
         detected,
         rule,
         custom_regex,
-        document.headings if document else None,
+        {**(document.headings if document else {}), **{line: 1 for line in recovered}},
         shared_patterns,
+        body_lines,
     )
     if document:
+        book.pictures = document.pictures
+        if book.pictures:
+            book.media_source = str(path)
         book.warnings = list(dict.fromkeys(document.warnings + book.warnings))
     return book
 
@@ -576,12 +711,35 @@ def import_recognition(settings):
     }
 
 
-def new_job(path, *, encoding="自动", rule=RULES[0], custom_regex=""):
+def new_job(path, *, encoding="自动", rule=RULES[0], custom_regex="", name_mode="auto"):
     path = Path(path).resolve()
+    from comics import is_archive
+
+    if is_archive(path) or path.is_dir():
+        from naming import comic_name, EXT
+
+        title, author = comic_name(path.name if path.is_dir() else EXT.sub("", path.name))
+        return BookJob(
+            str(path),
+            title,
+            author,
+            kind="comic",
+            cover_mode="page",
+            cover_source="漫画第 1 页",
+        )
+    from ebooks import BOOKS, book_job
+
+    if path.suffix.lower() in BOOKS:
+        return book_job(path, name_mode=name_mode)
     if path.suffix.lower() == ".txt":
         with path.open("rb") as f:
             data = f.read(32000)
         header = ""
+        if encoding == "自动":
+            try:
+                header = decode_bytes(data)[0]
+            except ValueError, UnicodeError:
+                pass
         choices = (
             ("utf-16",)
             if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
@@ -589,7 +747,7 @@ def new_job(path, *, encoding="自动", rule=RULES[0], custom_regex=""):
         )
         if encoding != "自动":
             choices = (encoding,)
-        for enc in choices:
+        for enc in (() if header else choices):
             try:
                 header = codecs.getincrementaldecoder(enc)("strict").decode(data, final=False)
                 break
@@ -609,7 +767,12 @@ def new_job(path, *, encoding="自动", rule=RULES[0], custom_regex=""):
         rule=rule,
         custom_regex=custom_regex,
         notes=meta.notes,
+        author_source=meta.author_source,
     )
+    if name_mode != "auto":
+        from naming import apply_name
+
+        apply_name(job, name_mode)
     for candidate in (
         path.with_suffix(".jpg"),
         path.with_suffix(".png"),
@@ -617,6 +780,18 @@ def new_job(path, *, encoding="自动", rule=RULES[0], custom_regex=""):
         path.parent / "cover.png",
     ):
         if candidate.is_file():
+            if candidate.stem.lower() == "cover" and path.stem.lower() != "cover":
+                from input_sources import SUPPORTED_SUFFIXES
+
+                if any(
+                    f != path
+                    and f.suffix.lower() in SUPPORTED_SUFFIXES
+                    and f.is_file()
+                    and not f.name.startswith("~$")
+                    for f in path.parent.iterdir()
+                ):
+                    job.notes.append("多本书共用目录，已跳过通用封面。可手动选择本地图片")
+                    break
             job.cover_path = str(candidate)
             job.cover_source = "同目录图片"
             break
@@ -624,15 +799,29 @@ def new_job(path, *, encoding="自动", rule=RULES[0], custom_regex=""):
 
 
 def read_job(job, *, use_preview_rules=False):
+    from ebooks import BOOKS, preview
+
+    if Path(job.path).suffix.lower() in BOOKS and job.kind != "comic":
+        return preview(job)
+    if job.kind == "comic":
+        from comics import read_comic
+
+        return read_comic(job)
     book = read_book(
         job.path,
         job.encoding,
         job.rule,
         job.custom_regex,
         job.title,
-        job.author if job.author or Path(job.path).suffix.lower() == ".txt" else None,
+        job.author or None,
         shared_patterns=job.preview_patterns if use_preview_rules else None,
+        recovered=job.recovered,
+        body_lines=job.body_lines,
     )
+    if job.supplements:
+        from chapter_check import supplement
+
+        supplement(book, job)
     for chapter in book.chapters:
         if chapter.kind != "volume":
             chapter.title = job.chapter_titles.get(str(chapter.line), chapter.title)
@@ -644,3 +833,14 @@ def safe_filename(text):
     if re.fullmatch(r"(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", text):
         text = "_" + text
     return text[:100] or "未命名"
+
+
+def output_stem(job):
+    # Keep bracketed artist credits once, including circles with a member name.
+    title = job.title
+    if job.kind == "comic" and job.author:
+        from naming import comic_name
+
+        if comic_name(title)[1] == job.author:
+            return safe_filename(title)
+    return safe_filename(title + (" - " + job.author if job.author else ""))

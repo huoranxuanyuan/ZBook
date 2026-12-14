@@ -6,8 +6,10 @@ from pathlib import Path
 
 from PIL import Image
 
-VERSION = "1.0.0"
-APP_NAME = "ZBook 小说转换器"
+VERSION = "1.0.1"
+TEST_BUILD = False
+VERSION_LABEL = VERSION + (" 测试版" if TEST_BUILD else "")
+APP_NAME = "ZBook 电子书转换器"
 AUTHOR = "huoranxuanyuan"
 COPYRIGHT = f"Copyright (C) 2026 {AUTHOR}"
 ASSET_DIR = Path(__file__).resolve().parent / "assets" / "branding"

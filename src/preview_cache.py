@@ -39,4 +39,7 @@ class SessionPreviewCache:
             data["characters"],
             data["warnings"],
             data.get("shared_patterns"),
+            data.get("pictures", {}),
+            data.get("media_source", ""),
+            data.get("language", "zh-CN"),
         )

@@ -2,6 +2,8 @@
 """Pixel-scrolled, virtual tree rows backed by Tk's standard tree data model."""
 
 import math
+import appearance as theme
+
 import tkinter as tk
 from tkinter import ttk, font as tkfont
 from functools import lru_cache
@@ -22,8 +24,10 @@ class PixelTreeview(tk.Canvas):
         self.scale = float(parent.tk.call("tk", "scaling")) / (96 / 72)
         self.books = style == "Books.Treeview"
         self.headers = "headings" in show
-        self.row_height = max(1, int((82 if self.books else 33) * self.scale))
-        self.header_height = int(27 * self.scale) if self.headers else 0
+        self.row_height = max(1, int((68 if self.books else 37) * self.scale))
+        self.issues = set()
+        self.hovered = None
+        self.header_height = int(47 * self.scale) if self.headers else 0
         self.offset = 0.0
         self.target = 0.0
         self.animation = None
@@ -37,7 +41,7 @@ class PixelTreeview(tk.Canvas):
             parent,
             width=1,
             height=max(1, height * self.row_height),
-            bg="#FFFFFF",
+            bg=theme.SHELF if self.books else theme.PAPER,
             bd=0,
             highlightthickness=0,
             takefocus=True,
@@ -50,6 +54,8 @@ class PixelTreeview(tk.Canvas):
         self.model = ttk.Treeview(
             parent, **args
         )  # Unmanaged data model, outside the Canvas clipping region.
+        self.bind("<Motion>", self.hover_row, add="+")
+        self.bind("<Leave>", lambda event: self.hover_row(), add="+")
         self.face = tkfont.Font(self, font=("Microsoft YaHei UI", 10))
         self.small = tkfont.Font(self, font=("Microsoft YaHei UI", 9))
         self.bold = tkfont.Font(self, font=("Microsoft YaHei UI", 10, "bold"))
@@ -210,7 +216,7 @@ class PixelTreeview(tk.Canvas):
 
     def _move(self, value, animate=False):
         self.target = max(0.0, min(self._limit(), float(value)))
-        if animate:
+        if animate and theme.motion_enabled():
             if self.animation is None:
                 self.animation = self._timer_owner.after(12, self._tick)
         else:
@@ -350,6 +356,92 @@ class PixelTreeview(tk.Canvas):
                 high = middle - 1
         return text[:low] + "…" if width > face.measure("…") else ""
 
+    def mark_issues(self, ids):
+        if ids != self.issues:
+            self.issues = ids
+            self._schedule()
+
+    def hover_row(self, event=None):
+        item = self.identify_row(event.y) if event else None
+        if item != self.hovered:
+            self.hovered = item
+            self._schedule()
+
+    def _shelf_entry(self, item, data, mid, width, active):
+        s = self.scale
+        lines = data["text"].split("\n", 1)
+        title = lines[0].lstrip("☑☐ ").strip()
+        detail = lines[1].strip() if len(lines) > 1 else ""
+        checked = data["text"].startswith("☑")
+        fill = theme.BLUE if checked else theme.PAPER
+        theme.plate(
+            self,
+            ("check", checked),
+            (16 * s, mid - 6.5 * s, 29 * s, mid + 6.5 * s),
+            2.5 * s,
+            fill,
+            theme.BLUE if checked else "#959EAB",
+        )
+        if checked:
+            self.create_image(22.5 * s, mid, image=theme.icon(self, "check", theme.PAPER, 14))
+        if data.get("image"):
+            self.create_image(38 * s, mid, image=data["image"][0], anchor="w", tags=("book-cover",))
+        left = 84 * s
+        alert = item in self.issues
+        available = max(0, round(width - left - (33 if alert else 14) * s))
+        self.create_text(
+            left,
+            mid - 11 * s,
+            text=self._fit(title, available, bold=True),
+            font=self.bold,
+            fill=theme.INK,
+            anchor="w",
+        )
+        self.create_text(
+            left,
+            mid + 11 * s,
+            text=self._fit(detail, available, small=True),
+            font=self.small,
+            fill="#51647B" if active else theme.MUTED,
+            anchor="w",
+        )
+        if alert:
+            self.create_image(
+                width - 17 * s, mid, image=theme.icon(self, "warn", "#BC5512", 16), tags=("issue",)
+            )
+
+    def _chapter_entry(self, item, depth, data, mid, width, active):
+        s = self.scale
+        bold = active or bool(set(data["tags"]) & {"full", "volume"})
+        x = (23 + depth * 14) * s
+        if self.get_children(item):
+            self.create_image(
+                x, mid, image=theme.icon(self, "down" if data["open"] else "right", theme.MUTED, 14)
+            )
+        else:
+            x -= 11 * s
+        left = x + 12 * s
+        values = data["values"]
+        suffix = str(values[0]) if values and values[0] != "—" else ""
+        tail = self.small.measure(suffix) + 23 * s
+        self.create_text(
+            left,
+            mid,
+            text=self._fit(data["text"], max(0, int(width - left - tail)), bold),
+            font=self.bold if bold else self.face,
+            fill=theme.INK,
+            anchor="w",
+        )
+        if suffix:
+            self.create_text(
+                width - 10 * s,
+                mid,
+                text=suffix,
+                font=self.small,
+                fill=theme.BLUE if active else theme.MUTED,
+                anchor="e",
+            )
+
     def _draw(self):
         self.redraw = None
         tk.Canvas.delete(self, "all")
@@ -357,145 +449,59 @@ class PixelTreeview(tk.Canvas):
         self.offset = min(self.offset, self._limit())
         self.target = min(self.target, self._limit())
         width = self.winfo_width()
-        height = self.winfo_height()
         selected = set(self.selection())
         first = max(0, int(self.offset / self.row_height))
         last = min(len(rows), math.ceil((self.offset + self.viewport()) / self.row_height) + 1)
+        s = self.scale
         for index in range(first, last):
             item, depth = rows[index]
             data = self.model.item(item)
             top = self.header_height + index * self.row_height - self.offset
+            bottom = top + self.row_height
             active = item in selected
-            if active:
-                self.create_rectangle(
-                    0, top, width, top + self.row_height, fill="#EBF2FC", outline=""
+            if active or item == self.hovered:
+                fill = (
+                    (theme.PICKED if self.books else theme.TRACK)
+                    if active
+                    else ("#E9EDF2" if self.books else "#F6F8FB")
                 )
-            color = "#235DAB" if active else "#243247"
-            if self.books:
-                lines = data["text"].split("\n", 1)
-                title = lines[0].lstrip("☑☐ ").strip()
-                detail = lines[1].strip() if len(lines) > 1 else ""
-                x = 13 * self.scale
-                y = top + 41 * self.scale
-                box = 11 * self.scale
-                checked = data["text"].startswith("☑")
-                self.create_rectangle(
-                    x,
-                    y - box / 2,
-                    x + box,
-                    y + box / 2,
-                    fill="#3679D5" if checked else "#FFFFFF",
-                    outline="#3679D5" if checked else "#9AA7B7",
-                    width=1,
+                x = round((10 if self.books else 7) * s)
+                theme.plate(
+                    self, ("row", active), (x, top + s, width - 2 * s, bottom - s), 8 * s, fill
                 )
-                if checked:
+                if active and not self.books:
                     self.create_line(
-                        x + 2 * self.scale,
-                        y,
-                        x + 4.5 * self.scale,
-                        y + 3 * self.scale,
-                        x + 9 * self.scale,
-                        y - 3 * self.scale,
-                        fill="#FFFFFF",
-                        width=max(1, 1.3 * self.scale),
+                        x + 2 * s,
+                        top + 6 * s,
+                        x + 2 * s,
+                        bottom - 6 * s,
+                        width=max(3, round(3 * s)),
+                        fill=theme.BLUE,
+                        capstyle="round",
                     )
-                left = 80 * self.scale
-                available = max(0, int(width - left - 10 * self.scale))
-                if data.get("image"):
-                    self.create_image(
-                        33 * self.scale,
-                        top + 41 * self.scale,
-                        image=data["image"][0],
-                        anchor="w",
-                        tags=("book-cover",),
-                    )
-                self.create_text(
-                    left,
-                    top + 19 * self.scale,
-                    text=self._fit(title, available),
-                    font=self.face,
-                    fill=color,
-                    anchor="w",
-                )
-                self.create_text(
-                    left,
-                    top + 41 * self.scale,
-                    text=self._fit(detail, available, small=True),
-                    font=self.small,
-                    fill="#567096" if active else "#7A8595",
-                    anchor="w",
-                )
-                values = data["values"]
-                badge = str(values[5]) if len(values) > 5 else ""
-                badge_color = (
-                    "#A56830"
-                    if "失败" in badge or "待补" in badge or "待核对" in badge
-                    else "#397A70" if "匹配" in badge or "已有" in badge else "#8A97A6"
-                )
-                self.create_text(
-                    left,
-                    top + 62 * self.scale,
-                    text=self._fit(badge, available, small=True),
-                    font=self.small,
-                    fill=badge_color,
-                    anchor="w",
-                    tags=("cover-state",),
-                )
+            mid = (top + bottom) / 2
+            if self.books:
+                self._shelf_entry(item, data, mid, width, active)
             else:
-                bold = bool(set(data["tags"]) & {"full", "volume"})
-                if not active and bold:
-                    color = "#285EAA" if "full" in data["tags"] else "#465A74"
-                x = (9 + depth * 15) * self.scale
-                middle = top + self.row_height / 2
-                if self.get_children(item):
-                    r = 3 * self.scale
-                    points = (
-                        (x - r, middle - r / 2, x + r, middle - r / 2, x, middle + r)
-                        if data["open"]
-                        else (x - r / 2, middle - r, x - r / 2, middle + r, x + r, middle)
-                    )
-                    self.create_polygon(points, fill="#8493A8", outline="")
-                left = x + 10 * self.scale
-                tail = 52 * self.scale
-                self.create_text(
-                    left,
-                    middle,
-                    text=self._fit(
-                        data["text"], max(0, int(width - left - tail - 10 * self.scale)), bold
-                    ),
-                    font=self.bold if bold else self.face,
-                    fill=color,
-                    anchor="w",
-                )
-                values = data["values"]
-                if values:
-                    self.create_text(
-                        width - 12 * self.scale,
-                        middle,
-                        text=str(values[0]),
-                        font=self.small,
-                        fill="#7190B5" if active else "#8A97A9",
-                        anchor="e",
-                    )
-        # Header overlays partially scrolled rows, so the top row can be clipped smoothly.
+                self._chapter_entry(item, depth, data, mid, width, active)
         if self.headers:
-            self.create_rectangle(0, 0, width, self.header_height, fill="#F7F8FA", outline="")
+            self.create_rectangle(0, 0, width, self.header_height, fill=theme.PAPER, outline="")
             self.create_text(
-                8 * self.scale,
+                16 * s,
                 self.header_height / 2,
                 text=self.model.heading("#0", "text"),
-                font=self.small,
-                fill="#788599",
+                font=self.bold,
+                fill=theme.MUTED,
                 anchor="w",
             )
             columns = self.model["columns"]
             if columns:
                 self.create_text(
-                    width - 12 * self.scale,
+                    width - 10 * s,
                     self.header_height / 2,
                     text=self.model.heading(columns[0], "text"),
                     font=self.small,
-                    fill="#788599",
+                    fill=theme.MUTED,
                     anchor="e",
                 )
         if self._scroll_command:

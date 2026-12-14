@@ -3,22 +3,27 @@
 
 from pathlib import Path
 import os
+import sys
+import queue
+import threading
+import updater
 import ctypes
 from ctypes import wintypes
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from encoder_trust import approve, find_converter, identity
-from branding import APP_NAME, VERSION, AUTHOR
+from branding import APP_NAME, VERSION_LABEL, AUTHOR
 from reading_style import LINE_HEIGHT, PARAGRAPH_GAP
 from ui_widgets import SlimScrollbar, SoftButton
-from layout_widgets import SmoothScrollCanvas
+from layout_widgets import SmoothScrollCanvas, SegmentedControl
+from appearance import INK, MUTED, CHROME, LINE
+from comics import DEVICES, DIRECTIONS
 
 from chapter_rules import RULES, SUPPLEMENT, SupplementalChapters, editable_rules
 from core import ENCODINGS, import_recognition
 from safe_regex import HeadingPattern
 
 COVER_STYLES = {"现代青绿": "modern", "暖调暮橙": "warm"}
-IMPORT_SCOPE = "以后导入的书"
 
 
 def work_area(parent):
@@ -79,8 +84,8 @@ def validate_converter(value):
 class SettingsDialog:
     def __init__(self, ui, show=True):
         self.ui = ui
-        self.book = ui.current_job()
-        self.target = self.book
+        current = ui.current_job()
+        current_comic = current and current.kind == "comic"
         self.scale = ui.ui_scale
         self.window = tk.Toplevel(ui.root)
         win = self.window
@@ -88,23 +93,15 @@ class SettingsDialog:
         win.title("ZBook 设置")
         win.configure(bg="#FFFFFF")
         win.transient(ui.root)
-        self.drafts = {IMPORT_SCOPE: import_recognition(ui.settings)}
-        self.active_scope = IMPORT_SCOPE
-        if self.book is not None:
-            self.active_scope = "当前书籍 · " + self.book.title
-            self.drafts[self.active_scope] = {
-                "encoding": self.book.encoding,
-                "rule": self.book.rule,
-                "custom_regex": self.book.custom_regex,
-            }
-        self.scope = tk.StringVar(win, value=self.active_scope)
-        initial = self.drafts[self.active_scope]
+        initial = import_recognition(ui.settings)
         self.encoding = tk.StringVar(win, value=initial["encoding"])
         self.rule = tk.StringVar(win, value=initial["rule"])
         self.regex = tk.StringVar(win, value=initial["custom_regex"])
         self.line_height = tk.StringVar(win, value=ui.line_height.get())
         self.gap = tk.StringVar(win, value=ui.gap.get())
         self.auto_cover = tk.BooleanVar(win, value=ui.auto_cover.get())
+        self.device = tk.StringVar(win, value=DEVICES[ui.settings["device"]][0])
+        self.direction = tk.StringVar(win, value=DIRECTIONS[ui.settings["direction"]])
         self.selected_encoder = None
         self.converter = tk.StringVar(win, value=ui.converter.get())
         style = ui.settings.get("cover_style", "modern")
@@ -118,27 +115,25 @@ class SettingsDialog:
         self.controls = {}
         self.help_labels = []
         header = tk.Frame(win, bg="#FFFFFF")
-        header.pack(fill="x", padx=24, pady=(20, 12))
+        inset = round(20 * self.scale)
+        header.pack(fill="x", padx=inset, pady=(inset, round(12 * self.scale)))
         tk.Label(
-            header, text="设置", bg="#FFFFFF", fg="#243247", font=("Microsoft YaHei UI", 17, "bold")
+            header, text="设置", bg="#FFFFFF", fg=INK, font=("Microsoft YaHei UI", 17, "bold")
         ).pack(anchor="w")
-        tk.Label(
-            header,
-            text="识别、阅读排版与转换偏好",
-            bg="#FFFFFF",
-            fg="#8993A3",
-            font=("Microsoft YaHei UI", 9),
-        ).pack(anchor="w", pady=(5, 0))
-        footer = tk.Frame(win, bg="#FFFFFF")
-        footer.pack(side="bottom", fill="x", padx=24, pady=(12, 18))
+        footer = tk.Frame(win, bg=CHROME, padx=inset, pady=round(12 * self.scale))
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(win, height=1, bg=LINE).pack(side="bottom", fill="x")
         self.apply_button = ui.button(
             footer, "保存设置", self.apply, pack={"side": "right"}, managed=False, primary=True
         )
         self.cancel_button = ui.button(
             footer, "取消", self.cancel, pack={"side": "right", "padx": (0, 8)}, managed=False
         )
+        self.sections = ("分章识别", "阅读排版", "封面与联网", "设备与漫画", "更新与高级")
+        self.tabs = SegmentedControl(win, self.sections, self.switch_section, self.scale)
+        self.tabs.pack(anchor="w", padx=inset, pady=(0, round(6 * self.scale)))
         container = tk.Frame(win, bg="#FFFFFF")
-        container.pack(fill="both", expand=True, padx=24)
+        container.pack(fill="both", expand=True, padx=inset)
         container.rowconfigure(0, weight=1)
         container.columnconfigure(0, weight=1)
         self.canvas = SmoothScrollCanvas(
@@ -157,57 +152,108 @@ class SettingsDialog:
         self.canvas.bind("<Configure>", self.resize)
         win.bind("<MouseWheel>", self.canvas.wheel)
         row = 0
+        self.starts = [row]
         self.section(row, "书籍识别")
         row += 1
-        if self.book is not None:
-            scope = self.combo(row, "应用范围", self.scope, (self.active_scope, IMPORT_SCOPE))
-            scope.bind("<<ComboboxSelected>>", self.change_scope)
-            self.controls["scope"] = scope
-            row += 1
-            self.hint(row, "下面三项保存到选定范围。TXT 编码用于纯文本书籍。")
-        else:
-            self.hint(row, "新书默认设置 · 保存后用于以后导入的书。")
+        self.hint(row, "新书自动使用。已导入的书请点“重新识别”。")
         row += 1
         self.controls["encoding"] = self.combo(row, "TXT 编码", self.encoding, ENCODINGS)
         row += 1
-        self.update_encoding_state()
         self.controls["rule"] = self.combo(row, "章节规则", self.rule, RULES)
         row += 1
         self.controls["regex"] = self.entry(row, "自定义正则", self.regex)
         row += 1
         self.hint(
             row,
-            "直接输入正则会启用“自动＋补充规则”，例如 幕间·.{1,30}。选择“自定义正则”可替换普通分章规则。",
+            "输入正则可补充分章规则。仅按正则分章时，选择“自定义正则”。",
         )
         row += 1
         self.rules_button = SoftButton(self.body, text="编辑共用补充规则", command=self.edit_rules)
         self.rules_button.grid(row=row, column=0, columnspan=2, sticky="w", pady=(2, 6))
         row += 1
-        self.regex.trace_add("write", self.pattern_edited)
-        self.section(row, "阅读与封面")
+        self.regex_trace = self.regex.trace_add("write", self.pattern_edited)
+        self.starts.append(row)
+        self.section(row, "阅读排版")
         row += 1
-        self.controls["line_height"] = self.entry(row, "正文行距", self.line_height)
+        self.controls["line_height"] = self.entry(row, "行距（倍）", self.line_height)
         row += 1
         self.controls["gap"] = self.entry(row, "段距（em）", self.gap)
+        row += 1
+        self.reset_button = SoftButton(self.body, text="恢复默认排版", command=self.reset_reading)
+        self.reset_button.grid(row=row, column=1, sticky="w", pady=5)
+        row += 1
+        self.starts.append(row)
+        self.section(row, "小说封面")
         row += 1
         self.controls["cover_style"] = self.combo(
             row, "文字封面", self.cover_style, tuple(COVER_STYLES)
         )
         row += 1
-        self.hint(row, "两种风格均带彩色设计，大字与明暗层次也适合彩色、黑白电纸书。")
-        row += 1
-        self.reset_button = SoftButton(self.body, text="恢复默认排版", command=self.reset_reading)
-        self.reset_button.grid(row=row, column=1, sticky="w", pady=5)
-        row += 1
         self.controls["auto_cover"] = ttk.Checkbutton(
-            self.body, text="允许转换时联网匹配缺失封面", variable=self.auto_cover
+            self.body, text="转换时自动搜索缺失的小说封面", variable=self.auto_cover
         )
         self.controls["auto_cover"].grid(row=row, column=0, columnspan=2, sticky="w", pady=(10, 4))
         row += 1
         self.hint(
             row,
-            "开启后会把书名、作者发送至多个公开书籍/图片站点，不上传正文。可关闭自动检索；手动搜封面仍会联网。",
+            "搜索会向书籍和图片网站发送书名、作者，不上传正文。",
         )
+        row += 1
+        self.section(row, "漫画封面")
+        row += 1
+        self.hint(row, "批量搜索保留自选封面。版本不确定时，在“检查”中选图。")
+        row += 1
+        self.hint(row, "EH 按编号或作品名搜索。部分网络需开启系统代理。")
+        row += 1
+        self.hint(row, "普通漫画按书名在 MangaDex、Bangumi 和 Jikan 搜索。")
+        row += 1
+        self.starts.append(row)
+        self.section(row, "漫画设备与翻页")
+        row += 1
+        self.hint(row, "新漫画自动使用。已导入的漫画请点“重新识别”。")
+        row += 1
+        self.controls["device"] = self.combo(
+            row, "设备预设", self.device, tuple(v[0] for v in DEVICES.values())
+        )
+        row += 1
+        self.controls["direction"] = self.combo(
+            row, "翻页方向", self.direction, tuple(DIRECTIONS.values())
+        )
+        row += 1
+        self.hint(
+            row,
+            "大图按屏幕等比缩小。保留原始尺寸请选择“通用”。",
+        )
+        row += 1
+        self.hint(
+            row,
+            "翻页方向不改变图片顺序。",
+        )
+        row += 1
+        self.starts.append(row)
+        self.section(row, "GitHub 在线更新")
+        row += 1
+        self.updating = False
+        self.available = None
+        self.update_info = tk.StringVar(win, value=f"当前 {VERSION_LABEL} · 仅接收 GitHub 正式版")
+        update_row = tk.Frame(self.body, bg="#FFFFFF")
+        update_row.grid(row=row, column=0, columnspan=2, sticky="ew")
+        self.update_button = ui.button(
+            update_row, "检查更新", self.check_update, managed=False, pack={"side": "right"}
+        )
+        desc = tk.Label(
+            update_row,
+            textvariable=self.update_info,
+            bg="#FFFFFF",
+            fg="#41546B",
+            font=("Microsoft YaHei UI", 9),
+            anchor="w",
+            justify="left",
+            wraplength=int(405 * self.scale),
+        )
+        desc.pack(side="left", fill="x", expand=True)
+        row += 1
+        self.hint(row, "更新后仍从原位置启动，保留设置和旧版备份。")
         row += 1
         self.section(row, "MOBI 编码器")
         row += 1
@@ -236,14 +282,21 @@ class SettingsDialog:
         row += 1
         self.section(row, "关于 ZBook")
         row += 1
-        self.hint(row, f"{APP_NAME} {VERSION} · 作者 {AUTHOR}")
+        self.hint(row, f"{APP_NAME} {VERSION_LABEL} · 作者 {AUTHOR}")
         row += 1
         self.hint(row, "原创部分采用 AGPL-3.0-only。第三方署名见 THIRD_PARTY_NOTICES.md。")
         row += 1
+        self.starts.append(row)
+        self.rows = [(int(w.grid_info()["row"]), w) for w in self.body.grid_slaves()]
+        self.select_section("设备与漫画" if current_comic else "分章识别")
         win.protocol("WM_DELETE_WINDOW", self.cancel)
         win.bind("<Escape>", lambda event: self.cancel())
         ui.root.update_idletasks()
-        self.placement = centered_geometry(ui.root, int(620 * self.scale), int(740 * self.scale))
+        self.placement = centered_geometry(
+            ui.root,
+            int(660 * self.scale),
+            min(int(545 * self.scale), ui.root.winfo_screenheight() - 90),
+        )
         width, height, x, y = self.placement
         win.geometry(f"{width}x{height}{x:+d}{y:+d}")
         if show:
@@ -252,6 +305,80 @@ class SettingsDialog:
             win.grab_set()
             win.lift()
             win.focus_set()
+
+    def check_update(self):
+        if self.updating or self.ui.busy:
+            return
+        version = self.available
+        if version:
+            if not getattr(sys, "frozen", False):
+                self.update_info.set("请从独立运行版 ZBook.exe 安装更新。")
+                return
+            if not messagebox.askokcancel(
+                "更新 ZBook",
+                f"安装正式版 {version} 并重新启动？程序将替换原位置的 ZBook.exe。\n\n更新会清空待转换列表并放弃未应用的设置。请先完成当前转换。",
+                parent=self.window,
+            ):
+                return
+        self.updating = True
+        self.update_info.set("正在下载并验证签名…" if version else "正在检查 GitHub 正式版…")
+        for control in (self.update_button, self.cancel_button, self.apply_button):
+            control.state(["disabled"])
+        result = queue.Queue()
+
+        def run():
+            try:
+                result.put(updater.stage(version, sys.executable) if version else updater.latest())
+            except Exception as error:
+                result.put(error)
+
+        def finish():
+            try:
+                value = result.get_nowait()
+            except queue.Empty:
+                self.window.after(120, finish)
+                return
+            self.updating = False
+            for control in (self.update_button, self.cancel_button, self.apply_button):
+                control.state(["!disabled"])
+            try:
+                if isinstance(value, Exception):
+                    raise value
+                if version:
+                    if self.ui.busy:
+                        raise ValueError("有任务正在运行，请结束任务后重试")
+                    updater.launch_update(value, version)
+                    self.cancel()
+                    self.ui.close()
+                elif updater.newer(value):
+                    self.available = value
+                    self.update_button.configure(text="下载并重启")
+                    self.update_info.set(f"当前 {VERSION_LABEL} · 可更新到正式版 {value}")
+                else:
+                    self.update_info.set(f"当前 {VERSION_LABEL} · GitHub 正式版 {value}，无需更新")
+            except Exception as exc:
+                self.available = None
+                self.update_button.configure(text="重新检查")
+                detail = (
+                    str(exc)[:70]
+                    if isinstance(exc, ValueError)
+                    else "请检查网络、代理设置和程序目录写入权限"
+                )
+                self.update_info.set(f"更新未完成，已保留原程序。{detail}")
+
+        threading.Thread(target=run, daemon=True).start()
+        self.window.after(120, finish)
+
+    def switch_section(self, index):
+        for row, widget in self.rows:
+            if self.starts[index] <= row < self.starts[index + 1]:
+                widget.grid()
+            else:
+                widget.grid_remove()
+        self.canvas.yview_moveto(0)
+
+    def select_section(self, name):
+        self.tabs.select(self.sections.index(name))
 
     def section(self, row, text):
         tk.Label(
@@ -267,7 +394,7 @@ class SettingsDialog:
             self.body,
             text=text,
             bg="#FFFFFF",
-            fg="#8A95A6",
+            fg=MUTED,
             font=("Microsoft YaHei UI", 9),
             justify="left",
             anchor="w",
@@ -324,29 +451,8 @@ class SettingsDialog:
             "custom_regex": self.regex.get(),
         }
 
-    def update_encoding_state(self):
-        is_txt = self.target is None or Path(self.target.path).suffix.lower() == ".txt"
-        self.controls["encoding"].configure(state="readonly" if is_txt else "disabled")
-
-    def change_scope(self, _event=None):
-        chosen = self.scope.get()
-        if chosen == self.active_scope:
-            return
-        self.drafts[self.active_scope] = self.recognition_values()
-        values = self.drafts[chosen]
-        self.target = None if chosen == IMPORT_SCOPE else self.book
-        self.encoding.set(values["encoding"])
-        self.rule.set(values["rule"])
-        self.regex.set(values["custom_regex"])
-        self.active_scope = chosen
-        self.update_encoding_state()
-
     def pattern_edited(self, *_):
-        if (
-            self.scope.get() == self.active_scope
-            and self.regex.get().strip()
-            and self.rule.get() not in (SUPPLEMENT, "自定义正则")
-        ):
+        if self.regex.get().strip() and self.rule.get() not in (SUPPLEMENT, "自定义正则"):
             self.rule.set(SUPPLEMENT)
 
     def reset_reading(self):
@@ -410,6 +516,8 @@ class SettingsDialog:
         self.converter.set("")
 
     def apply(self):
+        if self.updating:
+            return False
         try:
             try:
                 line_height = float(self.line_height.get())
@@ -433,46 +541,48 @@ class SettingsDialog:
         except (OSError, ValueError, TypeError) as exc:
             messagebox.showerror("设置未保存", str(exc), parent=self.window)
             return False
-        target = self.target
-        if target is not None:
-            changed = (target.encoding, target.rule, target.custom_regex)
-            if self.ui.current_job() is target:
-                self.ui.save_fields()
-            target.encoding = (
-                self.encoding.get()
-                if Path(target.path).suffix.lower() == ".txt"
-                else target.encoding
-            )
-            target.rule = self.rule.get()
-            target.custom_regex = self.regex.get()
-            if self.ui.current_job() is target:
-                self.ui.encoding.set(target.encoding)
-                self.ui.rule.set(target.rule)
-                self.ui.regex.set(target.custom_regex)
-            if (
-                changed != (target.encoding, target.rule, target.custom_regex)
-                or target.rule == SUPPLEMENT
-                or target.id not in self.ui.catalogs
-            ):
-                self.ui.invalidate_analysis(target.id)
-                self.ui.prepare_job(target)
-        else:
-            self.ui.settings["import_recognition"] = self.recognition_values()
+        previous = self.ui.settings.copy()
+        controls = (self.ui.line_height, self.ui.gap, self.ui.auto_cover, self.ui.converter)
+        values = [control.get() for control in controls]
+        self.ui.settings["import_recognition"] = self.recognition_values()
         self.ui.line_height.set(f"{line_height:g}")
         self.ui.gap.set(f"{gap:g}")
         self.ui.auto_cover.set(self.auto_cover.get())
         self.ui.converter.set(converter)
         self.ui.settings["cover_style"] = COVER_STYLES[self.cover_style.get()]
+        device = next(k for k, v in DEVICES.items() if v[0] == self.device.get())
+        direction = next(k for k, v in DIRECTIONS.items() if v == self.direction.get())
+        self.ui.settings.update(device=device, direction=direction)
+        if self.ui.persist() is False:
+            self.ui.settings.clear()
+            self.ui.settings.update(previous)
+            for control, value in zip(controls, values):
+                control.set(value)
+            messagebox.showerror(
+                "设置未保存",
+                "无法写入偏好设置，请检查配置目录的写入权限后重试。",
+                parent=self.window,
+            )
+            return False
         self.ui.preview_cover()
-        self.ui.persist()
+        changed = (
+            import_recognition(previous) != self.recognition_values()
+            or previous.get("device") != device
+            or previous.get("direction") != direction
+        )
+        if changed and self.ui.jobs:
+            self.ui.status.set("默认设置已保存，点“重新识别”可用于当前书籍。")
         self.cancel()
         return True
 
     def cancel(self):
+        if self.updating:
+            return
         if not self.window.winfo_exists():
             return
         if self.window.grab_current() is self.window:
             self.window.grab_release()
+        self.regex.trace_remove("write", self.regex_trace)
         self.window.destroy()
 
 

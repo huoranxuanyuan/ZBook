@@ -1,6 +1,6 @@
 {
-  "version": "1.0.0",
-  "file": "ZBook-1.0.0-third-party-sources.zip",
+  "version": "1.0.1",
+  "file": "ZBook-1.0.1-third-party-sources.zip",
   "bytes": 317735348,
   "sha256": "471f1846df46ff0e9dd19726822ba389bd9006497f15a772fddf0f8c74263ccc",
   "member_manifest": "third-party-sources/manifest.json",

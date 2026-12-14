@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIR = ROOT / "src"
 sys.path[:0] = [str(SOURCE_DIR), str(ROOT)]
 
-from branding import VERSION, AUTHOR, COPYRIGHT, ICON_FILE
+from branding import VERSION, TEST_BUILD, VERSION_LABEL, AUTHOR, COPYRIGHT, ICON_FILE
 from tools.publication import publication, PORTABLE_GENERATED
 from tools.verify_wheels import verify_wheels
 
@@ -97,7 +97,7 @@ def main():
     version_tuple = tuple(map(int, VERSION.split("."))) + (0,)
     version_file = work / "version-info.txt"
     version_file.write_text(
-        f"VSVersionInfo(ffi=FixedFileInfo(filevers={version_tuple!r},prodvers={version_tuple!r},mask=0x3f,flags=0,OS=0x40004,fileType=1,subtype=0,date=(0,0)),kids=[StringFileInfo([StringTable('080404b0',[StringStruct('FileDescription','ZBook 小说转换器'),StringStruct('FileVersion',{VERSION!r}),StringStruct('ProductName','ZBook 小说转换器'),StringStruct('ProductVersion',{VERSION!r}),StringStruct('CompanyName',{AUTHOR!r}),StringStruct('LegalCopyright',{COPYRIGHT!r})])]),VarFileInfo([VarStruct('Translation',[2052,1200])])])",
+        f"VSVersionInfo(ffi=FixedFileInfo(filevers={version_tuple!r},prodvers={version_tuple!r},mask=0x3f,flags={2 if TEST_BUILD else 0},OS=0x40004,fileType=1,subtype=0,date=(0,0)),kids=[StringFileInfo([StringTable('080404b0',[StringStruct('FileDescription','ZBook 电子书转换器 {VERSION_LABEL}'),StringStruct('FileVersion',{VERSION!r}),StringStruct('ProductName','ZBook 电子书转换器'),StringStruct('ProductVersion',{VERSION!r}),StringStruct('CompanyName',{AUTHOR!r}),StringStruct('LegalCopyright',{COPYRIGHT!r})])]),VarFileInfo([VarStruct('Translation',[2052,1200])])])",
         encoding="utf-8",
     )
     portable = release / ("ZBook-" + VERSION + "-Windows-x64")
@@ -122,6 +122,8 @@ def main():
         str(work / "work"),
         "--specpath",
         str(work),
+        "--add-data",
+        str(ROOT / "tools/release-public.pem") + ";tools",
         "--add-binary",
         str(engine) + ";engines/kindling",
         # Editable masters are included in the source ZIP. The executable
@@ -221,6 +223,7 @@ def main():
         native_digests[name] = digest(path)
     manifest = {
         "version": VERSION,
+        "test_build": TEST_BUILD,
         "author": AUTHOR,
         "copyright": COPYRIGHT,
         "license": "AGPL-3.0-only",

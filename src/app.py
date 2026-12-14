@@ -36,7 +36,7 @@ from batch_limits import (
     import_summary,
     validate_batch,
 )
-from preparation import prepare_covers
+from preparation import prepare_covers, protected
 from batch import Options, run_batch, find_converter
 from covers import quality_label, search_covers, search_details
 from collections import OrderedDict
@@ -44,7 +44,9 @@ from concurrent.futures import ThreadPoolExecutor
 from ui_widgets import SoftButton, NativeFileDrop, SlimScrollbar
 from reading_style import PROFILE, LINE_HEIGHT, PARAGRAPH_GAP, migrate_settings
 from branding import VERSION, APP_NAME, application_icon
-from paths import ROOT, DATA
+from paths import ROOT, DATA, APP_ROOT
+import desktop, review
+from comics import DEVICES, DIRECTIONS, MAX_BOOKS
 from epub_export import generated_cover, cover_bytes
 from cover_design import normalize_cover_style
 from layout_widgets import SmoothScrollCanvas
@@ -58,6 +60,13 @@ class ZBook:
     def __init__(self, root):
         self.root = root
         self.jobs = []
+        self.quality = {}
+        self.chapter_alerts = {}
+        self.acknowledged = {}
+        self.import_issues = []
+        self.failed_formats = {}
+        self.review_timer = None
+        self.page_token = self.page_future = self.page_resize_timer = None
         self.current = None
         self.parsed = None
         self.preview_token = 0
@@ -91,6 +100,7 @@ class ZBook:
         self.shutdown_ready = threading.Event()
         self.maintenance_after = None
         self.queue_thumbnails = {}
+        self.comic_thumbs = {}
         self.cover_results = {}
         self.directory_errors = {}
         self.outline_run = {}
@@ -102,21 +112,33 @@ class ZBook:
         self.controls = []
         DATA.mkdir(parents=True, exist_ok=True)
         self.settings = {
-            "output": str(ROOT / "output"),
+            "output": str(APP_ROOT),
+            "device": "leaf5",
+            "direction": "ltr",
             "converter": "",
-            "epub": False,
-            "mobi": True,
-            "auto_cover": False,
+            "epub": True,
+            "mobi": False,
+            "auto_cover": True,
             "line_height": f"{LINE_HEIGHT:g}",
             "paragraph_gap": f"{PARAGRAPH_GAP:g}",
         }
         self.restore()
+        if self.settings.get("follow_program") or (
+            "follow_program" not in self.settings
+            and self.settings.get("output") == str(ROOT / "output")
+        ):
+            self.settings["output"] = str(APP_ROOT)
+        for name, options in (("device", DEVICES), ("direction", DIRECTIONS)):
+            if self.settings.get(name) not in options:
+                self.settings[name] = next(iter(options))
         self.settings["cover_style"] = normalize_cover_style(self.settings.get("cover_style"))
         if self.settings.get("cover_pipeline_profile") != "automatic-cover-1":
-            self.settings.setdefault("auto_cover", False)
+            self.settings.setdefault("auto_cover", True)
             self.settings["cover_pipeline_profile"] = "automatic-cover-1"
-        if self.settings.get("output_profile") != "mobi-default-1":
-            self.settings.update(epub=False, mobi=True, output_profile="mobi-default-1")
+        self.settings["output_profile"] = "single-output-2"
+        # Resolve the old combined preference once. CLI batches keep explicit formats.
+        self.settings["mobi"] = bool(self.settings.get("mobi") and not self.settings.get("epub"))
+        self.settings["epub"] = not self.settings["mobi"]
         migrate_settings(self.settings)
         self.build()
         self.refresh_queue()
@@ -143,6 +165,7 @@ class ZBook:
         self.settings.update(
             {
                 "output": self.output.get(),
+                "follow_program": self.output.get() == str(APP_ROOT),
                 "converter": self.converter.get(),
                 "epub": self.epub.get(),
                 "mobi": self.mobi.get(),
@@ -167,6 +190,7 @@ class ZBook:
                 self.preferences_retry = self.root.after(150, self.persist)
             else:
                 logging.exception("偏好设置暂未写入，已保留原设置")
+            return False
 
     def build(self):
         from ui_layout import build_ui
@@ -194,9 +218,14 @@ class ZBook:
         width = self.preview_split.winfo_width()
         if width > 10:
             self.preview_ratio = self.preview_split.sash_coord(0)[0] / width
+            self.settings["preview_ratio"] = self.preview_ratio
 
-    def button(self, parent, text, command, pack=None, managed=True, primary=False):
-        btn = SoftButton(parent, text=text, command=command, primary=primary, height=34)
+    def button(
+        self, parent, text, command, pack=None, managed=True, primary=False, icon="", **options
+    ):
+        btn = SoftButton(
+            parent, text=text, command=command, primary=primary, height=33, icon=icon, **options
+        )
         btn.pack(**(pack or {"side": "left", "padx": (0, 6)}))
         if managed:
             self.controls.append(btn)
@@ -251,29 +280,37 @@ class ZBook:
         if self.busy:
             return
         item = self.tree.identify_row(event.y)
-        if item and event.x < int(28 * self.ui_scale):
+        if item and event.x < int(34 * self.ui_scale):
             job = next(j for j in self.jobs if j.id == item)
             job.selected = not job.selected
             self.refresh_queue()
             self.persist()
 
+    def show_quality(self):
+        review.request(self)
+        self.workspace_tabs.select(2)
+
     def add_files(self):
+        if self.busy:
+            return
         paths = filedialog.askopenfilenames(
-            title="导入小说或文档",
+            title="导入书籍",
+            parent=self.root,
             filetypes=[
-                ("小说和文档", "*.txt *.docx *.doc *.rtf *.pdf"),
+                ("书籍", "*.txt *.docx *.doc *.rtf *.pdf *.epub *.mobi"),
+                ("电子书", "*.epub *.mobi"),
                 ("TXT 文本", "*.txt"),
                 ("Word 文档", "*.docx *.doc *.rtf"),
                 ("PDF 文档", "*.pdf"),
                 ("所有文件", "*.*"),
             ],
         )
-        self.add_paths(paths)
+        self.add_paths(paths, books_only=True)
 
     def add_folder(self):
         folder = filedialog.askdirectory(title="选择书籍文件夹（包含子文件夹）")
         if folder:
-            self.add_paths([folder])
+            self.add_paths([folder], books_only=True)
 
     def show_progress(self, phase, done=0, total=1):
         total = max(1, float(total))
@@ -282,18 +319,32 @@ class ZBook:
         self.progress_phase.set(phase)
         self.progress_percent.set(f"{done/total:.0%}")
 
-    def add_paths(self, paths):
+    def add_paths(
+        self,
+        paths,
+        *,
+        comics_only=False,
+        merge_folders=False,
+        merge_archives=False,
+        books_only=False,
+    ):
         values = list(paths)
         if not values or self.busy:
             return
-        if len(values) > MAX_BATCH_FILES:
+        if len(values) > MAX_BOOKS + MAX_BATCH_FILES or (
+            not comics_only
+            and sum(Path(v).suffix.lower() in SUPPORTED_SUFFIXES for v in values) > MAX_BATCH_FILES
+        ):
             self.reject_import()
             return
-        if len(self.jobs) >= MAX_BATCH_FILES:
-            self.reject_import()
-            return
-        known = [job.path for job in self.jobs]
+        known = [p for job in self.jobs for p in (job.sources or [job.path])]
+        preferences = dict(self.settings)
+        self.just_added = []
+        self.workspace_tabs.select(0)
+        device, direction = self.settings["device"], self.settings["direction"]
         defaults = import_recognition(self.settings)
+        if preferences.get("book_name", "auto") != "auto":
+            defaults["name_mode"] = preferences["book_name"]
         self.import_token = object()
         token = self.import_token
         self.importing = True
@@ -301,9 +352,9 @@ class ZBook:
         self.busy = True
         self.cancel.clear()
         self.lock_controls(True)
-        self.status.set("正在后台检查导入文件，最多 50 本…")
+        self.status.set("正在后台检查导入文件…")
         self.queue_notice.set("正在后台导入，可随时停止")
-        self.queue_notice_label.configure(fg="#7A8595")
+        self.queue_notice_label.configure(fg="#5D687A")
         self.show_progress("导入书籍")
 
         def work():
@@ -311,20 +362,44 @@ class ZBook:
             errors = []
             count = 0
             try:
-                batch = collect_sources(values, known, self.cancel)
-                for index, path in enumerate(batch.paths, 1):
+                batch = collect_sources(
+                    values,
+                    known,
+                    self.cancel,
+                    comics_only=comics_only or merge_folders or merge_archives,
+                    merge_folders=merge_folders,
+                    books_only=books_only,
+                )
+                joining = merge_archives or (merge_folders and len(values) > 1)
+                if joining and (batch.errors or batch.duplicates or not batch.paths):
+                    raise ValueError("有重复或不可用的合订来源，请核对后重新选择")
+                targets = batch.paths[:1] if joining else batch.paths
+                for index, path in enumerate(targets, 1):
                     if self.cancel.is_set():
                         break
                     try:
                         batch.attempted.append(path)
                         with document_cancellation(self.cancel.is_set):
-                            job = new_job(path, **defaults)
+                            from naming import join_comics, apply_name
+
+                            job = (
+                                join_comics(batch.paths, folders=merge_folders)
+                                if joining
+                                else new_job(path, **defaults)
+                            )
+                            if job.kind == "comic":
+                                job.section_rule = preferences.get("section_rule", "clean")
+                                apply_name(job, preferences.get("comic_name", "auto"))
+                        if job.kind == "comic":
+                            job.merge_folders = merge_folders and path.is_dir()
+                            job.device = device
+                            job.direction = direction
                         job.status = "正在整理目录"
                         self.events.put(("import_job", token, job))
                         count += 1
                     except Exception as exc:
                         errors.append(path.name + ": " + str(exc))
-                    self.events.put(("import_progress", token, index, len(batch.paths)))
+                    self.events.put(("import_progress", token, index, len(targets)))
                 batch.stopped = self.cancel.is_set()
             except Exception as exc:
                 errors.append(str(exc))
@@ -364,8 +439,12 @@ class ZBook:
             window = self.cover_windows.pop(job_id, None)
             if window and window.winfo_exists():
                 window.destroy()
+            self.quality.pop(job_id, None)
+            self.chapter_alerts.pop(job_id, None)
+            self.failed_formats.pop(job_id, None)
             self.preview_lines.pop(job_id, None)
             self.queue_thumbnails.pop(job_id, None)
+            self.comic_thumbs.pop(job_id, None)
             self.cover_results.pop(job_id, None)
             self.directory_errors.pop(job_id, None)
             self.invalidate_analysis(job_id)
@@ -384,7 +463,7 @@ class ZBook:
         if self.busy:
             return
         if self.jobs and messagebox.askyesno(
-            "清空队列", "移出所有书籍？原文件和已导出的电子书都会保留。"
+            "清空列表", "移除列表中的全部书籍？原文件和已转换的电子书都会保留。"
         ):
             self.remove_jobs({job.id for job in self.jobs})
 
@@ -408,7 +487,10 @@ class ZBook:
             return
         if self.current and not self.busy:
             self.save_fields()
+        self.search_token = None
         self.current = selection[0]
+        self.tree.see(self.current)
+        self.page_token = None
         job = self.current_job()
         if not job:
             return
@@ -423,8 +505,9 @@ class ZBook:
         self.preview_cover()
         if load_preview:
             self.load_preview()
+        self.update_start()
 
-    def save_fields(self):
+    def save_fields(self, *, from_rule=False):
         job = self.current_job()
         if not job:
             return False
@@ -436,9 +519,12 @@ class ZBook:
             self.rule.get(),
             self.regex.get(),
         )
-        changed = (job.title, job.author) != (title, self.author.get().strip())
+        author = self.author.get().strip()
+        changed = (job.title, job.author) != (title, author)
         job.title = title
-        job.author = self.author.get().strip()
+        if job.kind != "comic" and not from_rule and job.author != author:
+            job.author_source = "manual" if author else ""
+        job.author = author
         job.encoding = self.encoding.get()
         job.rule = self.rule.get()
         job.custom_regex = self.regex.get()
@@ -448,6 +534,7 @@ class ZBook:
             self.invalidate_analysis(job.id)
             self.prepare_job(job)
         elif changed:
+            self.cover_results.pop(job.id, None)
             job.status = "待转换"
             if job.id in self.book_cache:
                 self.book_cache[job.id].metadata.title = job.title
@@ -535,12 +622,29 @@ class ZBook:
 
         rename_selection(self)
 
+    def apply_recognition_defaults(self, job):
+        if job.kind == "comic":
+            job.device = self.settings["device"]
+            job.direction = self.settings["direction"]
+        elif Path(job.path).suffix.lower() not in (".epub", ".mobi"):
+            defaults = import_recognition(self.settings)
+            job.encoding = (
+                defaults["encoding"] if Path(job.path).suffix.lower() == ".txt" else "自动"
+            )
+            job.rule = defaults["rule"]
+            job.custom_regex = defaults["custom_regex"]
+            if job.id == self.current:
+                self.encoding.set(job.encoding)
+                self.rule.set(job.rule)
+                self.regex.set(job.custom_regex)
+
     def reset_chapters(self):
         job = self.current_job()
-        if job:
-            job.chapter_titles = {}
-            job.status = "待转换"
-            self.prepare_job(job)
+        if not job or self.busy or job.id in self.preparing:
+            return
+        self.apply_recognition_defaults(job)
+        self.invalidate_analysis(job.id)
+        self.prepare_job(job)
 
     def placeholder_cover(self):
         im = open_image(
@@ -548,13 +652,32 @@ class ZBook:
         )
         im.thumbnail(self.cover_preview_size)
         self.cover_photo = ImageTk.PhotoImage(im, master=self.root)
-        self.cover_label.configure(image=self.cover_photo)
+        self.cover_label.configure(image=self.cover_photo, text="", width=0, height=0)
 
     def preview_cover(self):
+        self.shared_button.pack_forget()
         job = self.current_job()
         if not job:
             self.placeholder_cover()
             return
+        if job.kind == "comic" and not job.cover_path:
+            thumb = self.comic_thumbs.get(job.id)
+            if thumb and thumb[0] == job.cover_page:
+                self.cover_photo = ImageTk.PhotoImage(thumb[1], master=self.root)
+                self.cover_label.configure(image=self.cover_photo, text="", width=0, height=0)
+                self.cover_info.set(f"第 {job.cover_page} 页为封面，可在页面列表中更换")
+                return
+            self.cover_label.configure(
+                image="",
+                text=f"漫画封面\n第 {job.cover_page} 页",
+                fg="#32597E",
+                width=13,
+                height=8,
+                bg="#F0F5FC",
+            )
+            self.cover_info.set("选中漫画页面，点击「设此页为封面」")
+            return
+        self.cover_label.configure(text="", width=0, height=0, bg="#FFFFFF")
         try:
             raw = cover_bytes(
                 job.cover_path, job.title, job.author, self.settings.get("cover_style", "modern")
@@ -576,13 +699,14 @@ class ZBook:
             self.placeholder_cover()
             self.cover_info.set("封面无法读取：" + str(exc))
 
-    def assign_local_image(self, image, source):
+    def assign_local_image(self, image, source, raw=None):
         job = self.current_job()
         if not job:
             return
-        out = BytesIO()
-        image.convert("RGB").save(out, "JPEG", quality=95)
-        raw = out.getvalue()
+        if raw is None:
+            out = BytesIO()
+            image.convert("RGB").save(out, "JPEG", quality=95)
+            raw = out.getvalue()
         folder = DATA / "covers"
         folder.mkdir(exist_ok=True)
         path = folder / (hashlib.sha256(raw).hexdigest() + ".jpg")
@@ -593,6 +717,8 @@ class ZBook:
         job.cover_path = str(path)
         job.cover_source = source
         job.cover_mode = "image"
+        if job.kind == "comic":
+            job.pinned_page = ""
         job.status = "待转换"
         self.cover_results.pop(job.id, None)
         self.preview_cover()
@@ -604,13 +730,14 @@ class ZBook:
             messagebox.showinfo("未选书籍", "请先选择一本书")
             return
         path = filedialog.askopenfilename(
+            parent=self.cover_panel if self.cover_panel.winfo_viewable() else self.root,
             title="选择封面图片",
             filetypes=[("图片", "*.jpg *.jpeg *.png *.webp *.bmp"), ("所有文件", "*.*")],
         )
         if path:
             try:
                 raw = cover_bytes(path, "", "")
-                self.assign_local_image(open_image(BytesIO(raw)), "本地导入：" + Path(path).name)
+                self.assign_local_image(None, "本地导入：" + Path(path).name, raw=raw)
             except Exception as exc:
                 messagebox.showerror("封面导入失败", str(exc))
 
@@ -642,6 +769,11 @@ class ZBook:
             self.persist()
 
     def online_cover(self):
+        if self.current_job() and self.current_job().kind == "comic":
+            from studio import search
+
+            search(self, choose=True)
+            return
         if not self.save_fields():
             messagebox.showinfo("选择书籍", "请先选择一本书并填写书名")
             return
@@ -652,8 +784,15 @@ class ZBook:
             return
         win = tk.Toplevel(self.root)
         win.title("搜索封面 · " + job.title)
-        win.geometry(f"{int(880*self.ui_scale)}x{int(720*self.ui_scale)}")
-        win.minsize(int(740 * self.ui_scale), int(550 * self.ui_scale))
+        from settings_dialog import centered_geometry
+
+        w, h, x, y = centered_geometry(
+            self.root,
+            int(880 * self.ui_scale),
+            min(int(720 * self.ui_scale), self.root.winfo_screenheight() - 90),
+        )
+        win.geometry(f"{w}x{h}{x:+d}{y:+d}")
+        win.minsize(min(w, int(655 * self.ui_scale)), min(h, int(470 * self.ui_scale)))
         win.configure(bg="#ffffff")
         win.transient(self.root)
         self.cover_windows[job.id] = win
@@ -683,13 +822,13 @@ class ZBook:
             primary=True,
         )
         ttk.Label(
-            header, text="优先匹配书名与作者，图片候选请核对后选用。", foreground="#94949f"
+            header, text="优先匹配书名与作者，图片候选请核对后选用。", foreground="#5D687A"
         ).pack(anchor="w", pady=(10, 0))
         ttk.Label(
             win,
             textvariable=win.message,
             padding=(18, 4),
-            foreground="#007aff",
+            foreground="#0066df",
             wraplength=int(820 * self.ui_scale),
         ).pack(fill="x")
         win.progress = ttk.Progressbar(win, mode="indeterminate")
@@ -761,6 +900,10 @@ class ZBook:
         def choose(row):
             if self.busy:
                 return
+            if row.match != "书名、作者匹配" and not messagebox.askyesno(
+                "请核对封面", "候选图的作者尚未核实。确认用于《" + job.title + "》吗？", parent=win
+            ):
+                return
             job.cover_path = row.path
             job.cover_source = f'{row.provider} · {row.author or "作者待核对"}'
             job.cover_mode = "image"
@@ -784,7 +927,11 @@ class ZBook:
             im.thumbnail((int(190 * self.ui_scale), int(250 * self.ui_scale)))
             photo = ImageTk.PhotoImage(im)
             win.photos.append(photo)
-            ttk.Label(tile, image=photo, anchor="center").pack()
+            area = tk.Frame(
+                tile, bg="#F6F7F9", width=int(213 * self.ui_scale), height=int(255 * self.ui_scale)
+            )
+            area.pack(fill="x")
+            tk.Label(area, image=photo, bg="#F6F7F9").place(relx=0.5, rely=0.5, anchor="center")
             ttk.Label(
                 tile,
                 text=row.label,
@@ -802,14 +949,14 @@ class ZBook:
             ttk.Label(
                 tile,
                 text=f"{row.width} × {row.height} · {quality_label(row.width,row.height)}",
-                foreground="#007aff",
+                foreground="#0066df",
                 font=("Microsoft YaHei UI", 9),
             ).pack(fill="x", pady=(3, 0))
             ttk.Label(
                 tile,
                 text=row.match,
                 wraplength=int(230 * self.ui_scale),
-                foreground="#007aff" if "书名、作者匹配" == row.match else "#73737a",
+                foreground="#0066df" if "书名、作者匹配" == row.match else "#73737a",
                 font=("Microsoft YaHei UI", 9),
             ).pack(fill="x", pady=3)
             self.button(
@@ -845,7 +992,9 @@ class ZBook:
             messagebox.showerror("无法打开输出文件夹", str(exc), parent=self.root)
 
     def choose_output(self):
-        path = filedialog.askdirectory(title="选择电子书输出目录", initialdir=self.output.get())
+        path = filedialog.askdirectory(
+            parent=self.root, title="选择电子书输出目录", initialdir=self.output.get()
+        )
         if path:
             self.output.set(path)
             self.persist()
@@ -883,11 +1032,11 @@ class ZBook:
         else:
             messagebox.showinfo(
                 "暂无转换日志",
-                "开始转换后，可在这里打开进度日志；错误详情也会保存。",
+                "首次转换后可查看日志。",
                 parent=self.root,
             )
 
-    def start(self):
+    def start(self, retry=False):
         if self.busy:
             return
         if self.current and not self.save_fields():
@@ -904,6 +1053,12 @@ class ZBook:
             )
             return
         formats = tuple(f for f, var in [("epub", self.epub), ("mobi", self.mobi)] if var.get())
+        if retry:
+            formats = tuple(
+                f
+                for f in ("epub", "mobi")
+                if any(j.selected and f in self.failed_formats.get(j.id, ()) for j in self.jobs)
+            )
         try:
             if not formats:
                 raise ValueError("请至少选择一种输出格式")
@@ -913,7 +1068,7 @@ class ZBook:
                 raise ValueError("请选择输出目录")
             if "mobi" in formats and not find_converter(self.converter.get()):
                 raise ValueError(
-                    "没有找到 MOBI 编码器，请在“编码器设置”选择 Calibre 的 ebook-convert.exe，或仅输出 EPUB"
+                    "未找到 MOBI 编码器。请在“设置 → 更新与高级”中选择编码器，或改用 EPUB。"
                 )
             opts = Options(
                 self.output.get(),
@@ -924,10 +1079,15 @@ class ZBook:
                 float(self.gap.get()),
                 self.settings.get("cover_style", "modern"),
             )
+            if retry:
+                opts.retry_formats = dict(self.failed_formats)
             if not 0.9 <= opts.line_height <= 3 or not 0 <= opts.paragraph_gap <= 3:
                 raise ValueError("行距须在 0.9–3，段距须在 0–3")
             validate_batch([job for job in self.jobs if job.selected])
             snapshot = copy.deepcopy(self.jobs)
+            for j in snapshot:
+                if j.selected:
+                    self.failed_formats[j.id] = opts.retry_formats.get(j.id, formats)
             self.persist()
             self.busy = True
             self.operation = "convert"
@@ -999,7 +1159,23 @@ class ZBook:
             while time.monotonic() < deadline:
                 event = self.events.get_nowait()
                 kind = event[0]
-                if kind == "import_job":
+                if kind == "studio_search":
+                    from studio import receive_search
+
+                    receive_search(self, *event[1:])
+                elif kind == "comic_preview":
+                    desktop.receive_page(self, event)
+                elif kind == "comic_thumb":
+                    _, job_id, version, n, image = event
+                    job = next((j for j in self.jobs if j.id == job_id), None)
+                    if (
+                        job
+                        and (job.cover_page == n or job.pinned_page)
+                        and self.analysis_versions.get(job_id) == version
+                    ):
+                        job.cover_page = n
+                        desktop.install_cover(self, job, image)
+                elif kind == "import_job":
                     self.receive_import_job(event[1], event[2])
                 elif kind == "import_progress":
                     if self.operation == "import" and self.import_token is event[1]:
@@ -1017,7 +1193,7 @@ class ZBook:
                     break  # Render this book before processing its queued results.
                 elif kind == "prepare_progress":
                     if self.operation == "prepare" and not self.cancel.is_set():
-                        self.show_progress("封面刮削", event[1], event[2])
+                        self.show_progress("封面搜索", event[1], event[2])
                         self.status.set(event[3])
                 elif kind == "prepared_cover":
                     self.receive_prepared_cover(event[1])
@@ -1140,6 +1316,14 @@ class ZBook:
                             self.log("错误：" + result["error"])
                         if result.get("error_log"):
                             self.log("错误日志：" + result["error_log"])
+                        completed = {Path(x).suffix[1:].lower() for x in result["outputs"]}
+                        pending = tuple(
+                            f for f in result.get("requested_formats", ()) if f not in completed
+                        )
+                        if pending:
+                            self.failed_formats[result["id"]] = pending
+                        else:
+                            self.failed_formats.pop(result["id"], None)
                         if result["status"] == "完成":
                             job = next((j for j in self.jobs if j.id == result["id"]), None)
                             if job:
@@ -1192,14 +1376,19 @@ class ZBook:
         self.finish_close()
 
     def book_text(self, job):
+        if job.kind == "comic":
+            label = f"{job.chapter_count} 页" if job.chapter_count else job.status
+            return f'{"☑" if job.selected else "☐"}  {job.title}\n     漫画  ·  {label}  ·  {DIRECTIONS[job.direction]}'
         status = (
             "整理中…"
             if job.id in self.preparing
             else (f"{job.chapter_count} 章" if job.chapter_count else job.status)
         )
-        return f'{"☑" if job.selected else "☐"}  {job.title}\n     {job.author or "作者未填写"}  ·  {status}'
+        return f'{"☑" if job.selected else "☐"}  {job.title}\n     {job.author or "作者待确认"}  ·  {status}'
 
     def update_start(self):
+        review.request(self)
+        desktop.update_controls(self)
         waiting = sum(j.selected and j.id in self.preparing for j in self.jobs)
         self.start_button.state(
             ["disabled"]
@@ -1221,24 +1410,42 @@ class ZBook:
                 else ["!disabled"]
             )
             self.select_none_button.state(["disabled"] if self.busy or not count else ["!disabled"])
+        if hasattr(self, "select_all_button"):
+            if count and count == len(self.jobs):
+                self.select_all_button.pack_forget()
+            elif not self.select_all_button.winfo_manager():
+                self.select_all_button.pack(side="right")
+            if count and not self.select_none_button.winfo_manager():
+                self.select_none_button.pack(
+                    side="right",
+                    before=(
+                        self.select_all_button if self.select_all_button.winfo_manager() else None
+                    ),
+                )
+            elif not count:
+                self.select_none_button.pack_forget()
         if hasattr(self, "prepare_all_button"):
-            missing = sum(not (j.cover_path and Path(j.cover_path).is_file()) for j in self.jobs)
-            self.prepare_all_button.configure(text=f"全列表搜封面 · {missing} 本")
+            missing = sum(not protected(j) for j in self.jobs)
+            self.prepare_all_button.configure(text=f"补齐全部封面 · {missing} 本")
             self.prepare_all_button.state(
-                ["disabled"] if self.busy or not self.jobs else ["!disabled"]
+                ["disabled"] if self.busy or not missing else ["!disabled"]
+            )
+        if hasattr(self, "retry_button"):
+            self.retry_button.state(
+                ["disabled"]
+                if self.busy
+                or self.preparing
+                or not any(self.failed_formats.get(j.id) for j in self.jobs)
+                else ["!disabled"]
             )
         if hasattr(self, "organize_all_button"):
             self.organize_all_button.state(
                 ["disabled"] if self.busy or self.preparing or not self.jobs else ["!disabled"]
             )
-        for button in getattr(self, "outline_buttons", []):
+        blocked = self.busy or not self.current_job() or self.current in self.preparing
+        for index, button in enumerate(getattr(self, "outline_buttons", [])):
             button.state(
-                ["disabled"]
-                if self.busy
-                or not self.current_job()
-                or self.current in self.preparing
-                or self.parsed is None
-                else ["!disabled"]
+                ["disabled"] if blocked or (index == 0 and self.parsed is None) else ["!disabled"]
             )
         selected = self.chapter_tree.selection()
         if (
@@ -1256,37 +1463,35 @@ class ZBook:
                 self.empty_queue.lift()
         if hasattr(self, "summary"):
             self.summary.set(f"{len(self.jobs)} 本 · 已选 {count}")
+        if hasattr(self, "clear_button"):
+            from studio import update
+
+            update(self)
 
     def queue_menu(self, event):
         item = self.tree.identify_row(event.y)
         if item:
             self.tree.selection_set(item)
         selected = sum(job.selected for job in self.jobs)
-        menu = tk.Menu(self.root, tearoff=False)
-        menu.add_command(
-            label=f"移出已勾选的 {selected} 本",
-            command=self.remove_selected,
-            state="normal" if selected and not self.busy else "disabled",
-        )
+        if self.busy:
+            return
+        from studio import popup
+
+        rows = []
+        if selected:
+            rows.append((f"移除选中 · {selected} 本", self.remove_selected))
         if item:
-            menu.add_command(
-                label="仅移出当前书籍",
-                command=lambda: self.remove_jobs({item}),
-                state="disabled" if self.busy else "normal",
+            rows.append(("只移除当前书籍", lambda: self.remove_jobs({item})))
+        if self.jobs:
+            rows.extend(
+                [
+                    ("全选", self.select_all),
+                    ("取消全选", self.select_none),
+                    ("", None),
+                    ("清空列表", self.clear_queue),
+                ]
             )
-        menu.add_command(
-            label="全选", command=self.select_all, state="disabled" if self.busy else "normal"
-        )
-        menu.add_command(
-            label="取消全选", command=self.select_none, state="disabled" if self.busy else "normal"
-        )
-        menu.add_separator()
-        menu.add_command(
-            label="清空队列（保留文件）",
-            command=self.clear_queue,
-            state="disabled" if self.busy else "normal",
-        )
-        menu.tk_popup(event.x_root, event.y_root)
+            popup(self.tree, rows, (event.x_root, event.y_root))
 
     def organize_all(self):
         if self.busy or not self.jobs or self.preparing:
@@ -1305,11 +1510,13 @@ class ZBook:
         self.queue_notice.set("正在重新识别全部目录")
         self.show_progress("目录识别", 0, len(self.jobs))
         for job in self.jobs:
+            self.apply_recognition_defaults(job)
             self.invalidate_analysis(job.id)
             self.prepare_job(job, refresh=False)
         self.refresh_queue()
 
     def invalidate_analysis(self, job_id):
+        self.acknowledged.pop(job_id, None)
         future = self.analysis_futures.pop(job_id, None)
         if future is not None:
             future.cancel()
@@ -1352,6 +1559,20 @@ class ZBook:
                 ):
                     book = read_job(snapshot)
                 self.preview_store.save(job.id, version, book)
+                if snapshot.kind == "comic":
+                    try:
+                        from comics import preview_job
+
+                        thumb = preview_job(
+                            snapshot,
+                            book.chapters[snapshot.cover_page - 1].text,
+                            self.cover_preview_size,
+                        )
+                        self.events.put(
+                            ("comic_thumb", job.id, version, snapshot.cover_page, thumb)
+                        )
+                    except Exception:
+                        book.warnings.append("封面页无法预览，请检查图片")
                 self.events.put(("analysis_ready", job.id, version, book))
             except Exception as exc:
                 self.events.put(("analysis_error", job.id, version, str(exc)))
@@ -1379,6 +1600,8 @@ class ZBook:
                 )
                 and not self.cancel.is_set()
                 and not self.closing
+                and not self.editor.winfo_viewable()
+                and not self.root.grab_current()
             )
             if kind == "analysis_error":
                 self.directory_errors[job_id] = value
@@ -1397,6 +1620,22 @@ class ZBook:
             else:
                 self.directory_errors.pop(job_id, None)
                 book = value
+                if job.kind != "comic" and not job.author and book.metadata.author:
+                    job.author = book.metadata.author
+                    job.author_source = book.metadata.author_source
+                    job.notes = [note for note in job.notes if "未识别作者" not in note]
+                    if self.current == job_id:
+                        self.author.set(job.author)
+                if job.kind == "comic" and job.pinned_page:
+                    job.cover_page = next(
+                        (c.line for c in book.chapters if c.text == job.pinned_page), job.cover_page
+                    )
+                    if not job.cover_path:
+                        job.cover_source = f"漫画第 {job.cover_page} 页"
+                alerts = list(review.sequence_issues(book.chapters)) if job.kind != "comic" else []
+                alerts = [x for x in alerts if x.message not in self.acknowledged.get(job_id, ())]
+                self.chapter_alerts[job_id] = alerts
+                self.quality[job_id] = review.inspect_book(book, alerts)
                 job.preview_patterns = book.shared_patterns
                 job.chapter_count = count_chapters(book)
                 job.status = "目录已就绪"
@@ -1503,11 +1742,23 @@ class ZBook:
     def receive_import_job(self, token, job):
         if self.import_token is not token or self.closing:
             return
-        if len(self.jobs) >= MAX_BATCH_FILES or any(item.path == job.path for item in self.jobs):
+        if len(self.jobs) >= MAX_BATCH_FILES + MAX_BOOKS or any(
+            item.path == job.path for item in self.jobs
+        ):
             return
         self.jobs.append(job)
+        if hasattr(self, "just_added"):
+            self.just_added.append(job.id)
         self.prepare_job(job, refresh=False, follow_import=True)
-        self.refresh_queue()
+        self.tree.insert(
+            "",
+            "end",
+            iid=job.id,
+            text=self.book_text(job),
+            values=self.queue_values(job),
+            image=self.queue_thumbnail(job),
+        )
+        self.update_start()
 
     def finish_import(self, event):
         _, token, batch, count, errors = event
@@ -1524,34 +1775,59 @@ class ZBook:
         self.queue_notice.set(message)
         self.status.set(message)
         self.log(message)
-        for error in errors + (batch.errors if batch is not None else []):
+        self.import_issues = errors + (batch.errors if batch is not None else [])
+        review.request(self)
+        for error in self.import_issues:
             self.log(error)
         if self.jobs and not self.current:
             self.tree.selection_set(self.jobs[0].id)
         if batch is not None and batch.rejected:
             self.reject_import()
         self.persist()
+        from studio import duplicate_notice
 
-    def prepare_all(self):
+        duplicate_notice(self, getattr(self, "just_added", []))
+
+    def prepare_all(self, selected_only=False, *, current_only=False, category=None):
         if self.busy or not self.jobs:
             return
         if self.current and not self.save_fields():
             messagebox.showwarning("书名为空", "请先填写书名")
             return
+        targets = [
+            j
+            for j in self.jobs
+            if (not category or j.kind == category)
+            and (current_only or j.cover_mode != "generated")
+            and (current_only or not category or not protected(j))
+            and (not current_only or j.id == self.current)
+            and (j.selected or not selected_only)
+        ]
+        if not targets:
+            self.status.set("已有封面均已保留，可在封面菜单中单独搜索")
+            return
+        self.quick_search = current_only
+        self.prepare_ids = {j.id for j in targets}
         self.busy = True
         self.operation = "prepare"
         self.prepare_report = None
         self.cancel.clear()
         self.begin_task_log("cover-search")
         self.lock_controls(True)
-        self.show_progress("封面刮削", 0, len(self.jobs))
-        self.status.set("正在联网搜索缺失封面…")
+        self.show_progress("封面搜索", 0, len(targets))
+        self.status.set("正在搜索封面…" if current_only else "正在搜索缺失封面…")
         self.workspace_tabs.select(0)
-        self.queue_notice.set("搜索缺失封面 · 已有图片保留")
+        self.queue_notice.set("搜索封面 · 保留已选封面")
         self.log(
-            f"全列表搜封面：共 {len(self.jobs)} 本 · 联网搜索、下载并应用；已有图片保留，不重新识别目录"
+            "搜索当前书籍封面，未找到时保留原封面"
+            if current_only
+            else f"搜索封面 · 共 {len(targets)} 本 · 保留已选封面"
         )
-        snapshot = copy.deepcopy(self.jobs)
+        snapshot = copy.deepcopy(targets)
+        if current_only:
+            self.queue_notice.set("正在匹配当前书籍，未找到时保留原封面")
+            snapshot[0].cover_path = ""
+            snapshot[0].cover_mode = "auto"
 
         def work():
             try:
@@ -1605,16 +1881,31 @@ class ZBook:
             return
         if not self.follow_current_book(job_id):
             return
-        self.queue_notice.set(f"封面刮削 {index}/{total} · {self.current_job().title}")
-        self.show_progress("封面刮削", index - 1, total)
+        self.queue_notice.set(f"封面搜索 {index}/{total} · {self.current_job().title}")
+        self.show_progress("封面搜索", index - 1, total)
 
     def receive_prepared_cover(self, result):
         job = next((job for job in self.jobs if job.id == result["id"]), None)
         if not job:
             return
         row = result["cover"]
-        self.cover_results[job.id] = result
-        if row:
+        if result.get("identity", (job.title, job.author)) != (job.title, job.author):
+            return
+        if not result["kept"]:
+            self.cover_results[job.id] = result
+        if row and job.kind == "comic":
+            job.cover_source = f"{row.provider} · 自动匹配"
+            job.status = "待转换"
+            job.pinned_page = result.get("page", "")
+            if row.page:
+                job.cover_page = row.page
+                job.cover_mode = "page"
+                job.cover_path = ""
+            else:
+                job.cover_mode = "image"
+                job.cover_path = row.path
+        elif row:
+            job.notes = [n for n in job.notes if n != "自动采用书名匹配的图片候选，作者请核对"]
             job.cover_path = row.path
             job.cover_source = f"{row.provider} · 自动匹配"
             job.cover_mode = "auto"
@@ -1625,7 +1916,13 @@ class ZBook:
         label = (
             "已保留封面"
             if result["kept"]
-            else "封面已匹配" if row else "封面获取失败" if result["error"] else "未找到匹配封面"
+            else (
+                "封面待确认"
+                if result.get("choices")
+                else (
+                    "封面已匹配" if row else "封面获取失败" if result["error"] else "未找到匹配封面"
+                )
+            )
         )
         self.log(
             "《" + job.title + "》：" + label + (" · " + result["error"] if result["error"] else "")
@@ -1633,7 +1930,7 @@ class ZBook:
         self.refresh_job(job)
         if self.current == job.id:
             self.preview_cover()
-            if row and row.match != "书名、作者匹配":
+            if row and job.kind != "comic" and row.match != "书名、作者匹配":
                 self.notes.set("\n".join(job.notes))
 
     def complete_preparation(self):
@@ -1644,9 +1941,13 @@ class ZBook:
         results = {row["id"]: row for row in report["results"]}
         missing = []
         for job in self.jobs:
+            if job.id not in self.prepare_ids:
+                continue
             if job.cover_path and Path(job.cover_path).is_file():
                 continue
             row = results.get(job.id)
+            if row and (row.get("cover") or row.get("kept")):
+                continue
             reason = (
                 (row.get("reason") or row.get("error") or "未找到可用的匹配封面")
                 if row
@@ -1671,21 +1972,49 @@ class ZBook:
                 "reason": reason,
             }
             self.refresh_job(job)
-        covered = len(self.jobs) - len(missing)
-        message = f"封面搜索完成 · 封面 {covered}/{len(self.jobs)}" + (
+        covered = len(self.prepare_ids) - len(missing)
+        message = f"封面搜索完成 · 封面 {covered}/{len(self.prepare_ids)}" + (
             f" · {len(missing)} 本待补封面" if missing else ""
         )
+        pending = sum(bool(x.get("choices")) for x in results.values())
+        if pending:
+            message = f"已匹配 {covered} 本 · {pending} 本封面待确认"
+            if len(missing) > pending:
+                message += f" · {len(missing)-pending} 本未匹配"
         if report.get("stopped"):
             message = "已停止 · " + message
         self.queue_notice.set(
-            f"图片封面 {covered}/{len(self.jobs)}" + (f" · 待补 {len(missing)}" if missing else "")
+            f"图片封面 {covered}/{len(self.prepare_ids)}"
+            + (f" · 待补 {len(missing)}" if missing else "")
         )
+        if getattr(self, "quick_search", False) and not report.get("stopped"):
+            matched = any(row.get("cover") for row in results.values())
+            message = "已匹配并应用当前书籍封面" if matched else "未能匹配新封面，已保留原设置"
+            self.queue_notice.set(message)
+        if report.get("paused"):
+            message += " · " + report["paused"][0]
         self.log(message)
         self.log_missing_covers(missing)
         serial = {
             **report,
             "results": [
-                {**row, "cover": asdict(row["cover"]) if row["cover"] else None}
+                {
+                    **{
+                        k: v
+                        for k, v in row.items()
+                        if k not in ("identity", "choices", "page", "cover")
+                    },
+                    "candidates": len(row.get("choices", [])),
+                    "cover": (
+                        {
+                            k: v
+                            for k, v in asdict(row["cover"]).items()
+                            if k not in ("image_url", "source")
+                        }
+                        if row["cover"]
+                        else None
+                    ),
+                }
                 for row in report["results"]
             ],
             "missing_covers": missing,
@@ -1694,7 +2023,7 @@ class ZBook:
             json.dumps(serial, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         if missing:
-            self.workspace_tabs.select(1)
+            self.workspace_tabs.select(2 if pending else 1)
         self.busy = False
         self.operation = None
         self.lock_controls(False)
@@ -1717,12 +2046,10 @@ class ZBook:
         self.refresh_queue()
 
     def reject_import(self):
-        message = (
-            "一次最多导入 50 个文件，列表最多容纳 50 本。\n本次未导入，请减少文件数量或拆分文件夹。"
-        )
-        self.queue_notice.set("无法导入：每次最多 50 本，请减少文件或拆分文件夹")
+        message = "每批最多 50 本小说、250 本漫画，拖入时一次最多 50 个路径。\n本次未导入，请减少文件数量或拆分文件夹。"
+        self.queue_notice.set("无法导入 · 小说上限 50 本，漫画上限 250 本")
         self.queue_notice_label.configure(fg="#BF5A58")
-        self.status.set("无法导入：超过 50 本上限，本次未导入")
+        self.status.set("无法导入 · 数量超限，请拆分批次")
         messagebox.showwarning("超过导入上限", message, parent=self.root)
 
     def outline_menu(self, event):
@@ -1731,16 +2058,25 @@ class ZBook:
         menu(self, event)
 
     def on_queue_double_click(self, event):
-        if self.busy or not 30 * self.ui_scale <= event.x <= 76 * self.ui_scale:
+        if self.busy or not 34 * self.ui_scale <= event.x <= 78 * self.ui_scale:
             return
         item = self.tree.identify_row(event.y)
         if item:
             self.tree.selection_set(item)
             self.on_select()
-            self.online_cover()
+            desktop.show_cover(self)
         return "break"
 
     def queue_cover_label(self, job):
+        if job.kind == "comic":
+            if job.cover_path and not Path(job.cover_path).is_file():
+                return "封面已失效"
+            result = self.cover_results.get(job.id, {})
+            if result.get("choices") and result.get("identity") == (job.title, job.author):
+                return "封面待确认"
+            if job.cover_path:
+                return "已匹配封面" if "自动匹配" in job.cover_source else "自选封面"
+            return f"封面第 {job.cover_page} 页"
         if job.cover_path and Path(job.cover_path).is_file():
             row = self.cover_results.get(job.id, {})
             if row.get("cover") and row["cover"].match != "书名、作者匹配":
@@ -1775,12 +2111,17 @@ class ZBook:
             stamp = (path.stat().st_mtime_ns, path.stat().st_size) if path else None
         except OSError:
             stamp = None
-        key = (job.cover_path, stamp, size, job.cover_mode)
+        key = (job.cover_path, stamp, size, job.cover_mode, job.cover_page)
         cached = self.queue_thumbnails.get(job.id)
         if cached and cached[0] == key:
             return cached[1]
         image = Image.new("RGB", size, "#F3F5F7")
-        if path and stamp:
+        thumb = self.comic_thumbs.get(job.id)
+        if job.kind == "comic" and not job.cover_path and thumb and thumb[0] == job.cover_page:
+            source = thumb[1].copy()
+            source.thumbnail(size, Image.Resampling.LANCZOS)
+            image.paste(source, ((size[0] - source.width) // 2, (size[1] - source.height) // 2))
+        elif path and stamp:
             try:
                 with open_image(path) as source:
                     source = source.convert("RGB")
@@ -1800,6 +2141,11 @@ class ZBook:
             draw.rectangle((w * 0.2, h * 0.25, w * 0.8, h * 0.29), fill="#ABB8C4")
             draw.rectangle((w * 0.2, h * 0.36, w * 0.65, h * 0.39), fill="#CBD4DE")
             draw.ellipse((w * 0.25, h * 0.72, w * 1.35, h * 1.25), fill="#D9E5E1")
+        mask = Image.new("L", size)
+        ImageDraw.Draw(mask).rounded_rectangle(
+            (0, 0, size[0] - 1, size[1] - 1), radius=max(2, round(3 * scale)), fill=255
+        )
+        image.putalpha(mask)
         photo = ImageTk.PhotoImage(image, master=self.root)
         self.queue_thumbnails[job.id] = (key, photo)
         return photo
@@ -1870,7 +2216,7 @@ class ZBook:
             encoding="utf-8",
         )
         if missing:
-            self.workspace_tabs.select(1)
+            self.workspace_tabs.select(2 if pending else 1)
         self.busy = False
         self.operation = None
         self.lock_controls(False)
@@ -1881,7 +2227,11 @@ class ZBook:
     def summarize_conversion_covers(self, report):
         missing = []
         for row in report["results"]:
-            if row.get("cover_type") == "图片封面" or row.get("cover_source") == "指定文字封面":
+            if (
+                row.get("kind") == "comic"
+                or row.get("cover_type") == "图片封面"
+                or row.get("cover_source") == "指定文字封面"
+            ):
                 continue
             reason = next(
                 (warning for warning in row.get("warnings", []) if "封面" in warning),
@@ -1954,6 +2304,10 @@ class ZBook:
 
 
 def main():
+    if sys.argv[1:2] == ["--install-release"] and len(sys.argv) == 3:
+        from updater import installer
+
+        raise SystemExit(installer(sys.argv[2]))
     if os.name == "nt":
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)

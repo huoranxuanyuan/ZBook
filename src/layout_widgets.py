@@ -2,6 +2,7 @@
 """Quiet surfaces, segmented navigation and short explanatory tooltips."""
 
 import tkinter as tk
+import appearance as style
 from tkinter import font as tkfont
 
 
@@ -41,110 +42,149 @@ def rounded(canvas, box, radius, **options):
     )
 
 
-class Surface(tk.Canvas):
-    def __init__(self, parent, scale=1, padding=16, expand=False, height=100, **options):
-        self.scale = scale
-        self.padding = int(padding * scale)
-        self.expand_body = expand
-        super().__init__(
-            parent, bg="#F4F5F7", bd=0, highlightthickness=0, height=int(height * scale), **options
-        )
-        self.body = tk.Frame(self, bg="#FFFFFF")
-        self.window = self.create_window(
-            (self.padding, self.padding), window=self.body, anchor="nw"
-        )
-        self.bind("<Configure>", self.layout)
-        if not expand:
-            self.body.bind("<Configure>", self.fit)
-
-    def fit(self, event=None):
-        requested = self.body.winfo_reqheight() + 2 * self.padding
-        if int(self.cget("height")) != requested:
-            self.configure(height=requested)
-
-    def layout(self, event=None):
-        width = max(1, self.winfo_width())
-        height = max(1, self.winfo_height())
-        self.delete("surface")
-        rounded(
-            self,
-            (1, 1, width - 1, height - 1),
-            int(14 * self.scale),
-            fill="#FFFFFF",
-            outline="#E6E9EE",
-            width=1,
-            tags="surface",
-        )
-        self.tag_lower("surface")
-        self.itemconfigure(self.window, width=max(1, width - 2 * self.padding))
-        if self.expand_body:
-            self.itemconfigure(self.window, height=max(1, height - 2 * self.padding))
-
-
 class SegmentedControl(tk.Canvas):
+    """Shared switch for tabs, settings and output. Animated track follows logical selection."""
+
     def __init__(self, parent, labels, command, scale=1):
         self.labels = labels
         self.command = command
         self.scale = scale
         self.selected = 0
-        self.face = tkfont.Font(parent, font=("Microsoft YaHei UI", 10))
-        self.segment = max(self.face.measure(label) for label in labels) + int(34 * scale)
+        self.disabled = False
+        self.hover = None
+        self.face = tkfont.Font(parent, font=(style.FONT, 10))
+        self.strong = tkfont.Font(parent, font=(style.FONT, 10, "bold"))
+        self.inset = round(3 * scale)
+        self.widths = [
+            max(round(54 * scale), self.strong.measure(label) + round(24 * scale))
+            for label in labels
+        ]
+        self.position = self.bounds(0)
         super().__init__(
             parent,
-            width=self.segment * len(labels) + 6,
-            height=int(36 * scale),
-            bg="#FFFFFF",
+            width=sum(self.widths) + 2 * self.inset,
+            height=round(34 * scale),
+            bg=parent.cget("bg"),
             highlightthickness=0,
             bd=0,
             takefocus=True,
             cursor="hand2",
         )
-        self.bind("<Configure>", lambda event: self.draw())
+        self.transition = style.Transition(self)
+        for event in ("<Configure>", "<FocusIn>", "<FocusOut>"):
+            self.bind(event, lambda e: self.draw())
         self.bind("<Button-1>", self.click)
-        self.bind("<Left>", lambda event: self.select(max(0, self.selected - 1)))
-        self.bind(
-            "<Right>", lambda event: self.select(min(len(self.labels) - 1, self.selected + 1))
-        )
-        self.bind("<FocusIn>", lambda event: self.draw())
-        self.bind("<FocusOut>", lambda event: self.draw())
+        self.bind("<Motion>", self.motion)
+        self.bind("<Leave>", lambda e: self.motion(None))
+        self.bind("<Left>", lambda e: self.select(self.selected - 1))
+        self.bind("<Right>", lambda e: self.select(self.selected + 1))
+        self.bind("<Home>", lambda e: self.select(0))
+        self.bind("<End>", lambda e: self.select(len(self.labels) - 1))
+        self.draw()
+
+    def destroy(self):
+        self.command = None
+        super().destroy()
+
+    def bounds(self, index):
+        left = self.inset + sum(self.widths[:index])
+        return left, left + self.widths[index]
+
+    def hit(self, x):
+        for i in range(len(self.labels)):
+            if x < self.bounds(i)[1]:
+                return i
+        return len(self.labels) - 1
+
+    def click(self, event):
+        if not self.disabled:
+            self.focus_set()
+            self.select(self.hit(event.x))
+        return "break"
+
+    def motion(self, event):
+        hover = self.hit(event.x) if event and not self.disabled else None
+        if hover != self.hover:
+            self.hover = hover
+            self.draw()
+
+    def state(self, states):
+        for state in states:
+            if state in ("disabled", "!disabled"):
+                self.disabled = state == "disabled"
+        self.configure(takefocus=not self.disabled, cursor="arrow" if self.disabled else "hand2")
         self.draw()
 
     def draw(self):
         self.delete("all")
-        height = int(self.cget("height"))
-        pad = int(3 * self.scale)
-        for index, label in enumerate(self.labels):
-            center = pad + (index + 0.5) * self.segment
+        h = int(self.cget("height"))
+        w = int(self.cget("width"))
+        s = self.scale
+        d = self.inset
+        focused = self.focus_get() == self and not self.disabled and self.hover is None
+        style.plate(self, "track", (0, 0, w, h), 8 * s, style.TRACK, "#82B3F2" if focused else "")
+        left, right = self.position
+        style.plate(
+            self, "thumb", (left, d, right, h - d + 1), 6 * s, style.PAPER, "#DFE3E9", shadow=True
+        )
+        for i, label in enumerate(self.labels):
+            center = sum(self.bounds(i)) / 2
+            count = label[2:].strip() if label.startswith("检查") else ""
+            if count.isdecimal():
+                label = "检查"
+                text = count if int(count) <= 99 else "99+"
+                half = (13 if len(text) > 2 else 9) * s
+                center -= half + 3 * s
+                badge = center + self.face.measure(label) / 2 + 5 * s + half
+                style.plate(
+                    self,
+                    "badge",
+                    (badge - half, h / 2 - 8.5 * s, badge + half, h / 2 + 8.5 * s),
+                    8.5 * s,
+                    "#D7502B",
+                )
+                self.create_text(
+                    badge, h / 2, text=text, font=("Segoe UI", 8, "bold"), fill=style.PAPER
+                )
             self.create_text(
                 center,
-                height / 2 - int(3 * self.scale),
+                h / 2,
                 text=label,
-                font=self.face,
-                fill="#2869BF" if index == self.selected else "#8993A3",
+                font=self.strong if self.selected == i else self.face,
+                fill=(
+                    "#9CA3AE"
+                    if self.disabled
+                    else style.BLUE if self.hover == i and self.selected != i else style.INK
+                ),
             )
-            if index == self.selected:
-                self.create_line(
-                    pad + index * self.segment + int(12 * self.scale),
-                    height - 2,
-                    pad + (index + 1) * self.segment - int(12 * self.scale),
-                    height - 2,
-                    fill="#4A83D1",
-                    width=max(2, int(2 * self.scale)),
-                )
+
+    def position_at(self, index):
+        if index == self.selected:
+            return
+        self.selected = index
+        start, end = self.position, self.bounds(index)
+
+        def move(t):
+            self.position = tuple(a + (b - a) * t for a, b in zip(start, end))
+            self.draw()
+
+        self.transition.run(155, move)
 
     def select(self, index):
-        self.selected = index
-        self.draw()
-        self.command(index)
-
-    def click(self, event):
-        self.focus_set()
-        self.select(max(0, min(len(self.labels) - 1, int(event.x / self.segment))))
+        if not self.disabled:
+            index = max(0, min(len(self.labels) - 1, index))
+            self.position_at(index)
+            self.command(index)
+        return "break"
 
 
 class Tooltip:
-    def __init__(self, widget, text):
+    def __init__(self, widget, text, follow=False):
         self.widget = widget
+        self.follow = follow
+        if follow:
+            widget.bind("<Motion>", self.schedule, add="+")
+            widget.bind("<MouseWheel>", self.hide, add="+")
         self.text = text
         self.timer = None
         self.window = None
@@ -157,32 +197,53 @@ class Tooltip:
 
     def schedule(self, event=None):
         self.hide()
-        self.timer = self.widget.after(550, self.show)
+        self.timer = self.widget._root().after(550, self.show)
 
     def show(self):
         self.timer = None
         if not self.widget.winfo_exists():
             return
+        value = self.text() if callable(self.text) else self.text
+        root = self.widget.winfo_toplevel()
+        if (
+            not value
+            or not self.widget.winfo_viewable()
+            or self.widget.tk.call("grab", "current", self.widget._w) not in ("", str(root))
+        ):
+            return
         self.window = tk.Toplevel(self.widget)
+        self.window.withdraw()
         self.window.overrideredirect(True)
-        self.window.configure(bg="#DDE2E9")
+        self.window.configure(bg=style.LINE)
         tk.Label(
             self.window,
-            text=self.text() if callable(self.text) else self.text,
-            bg="#FFFFFF",
-            fg="#44546A",
-            font=("Microsoft YaHei UI", 9),
+            text=value,
+            bg=style.PAPER,
+            fg=style.INK,
+            font=(style.FONT, 9),
             padx=10,
             pady=6,
+            wraplength=max(160, int(root.winfo_width() * 0.56)),
+            justify="left",
         ).pack(padx=1, pady=1)
-        self.window.geometry(
-            f"+{self.widget.winfo_rootx()}+{self.widget.winfo_rooty()+self.widget.winfo_height()+6}"
-        )
+        self.window.update_idletasks()
+        if self.follow:
+            x, base = self.widget.winfo_pointerxy()
+            y = base + 19
+        else:
+            x, base = self.widget.winfo_rootx(), self.widget.winfo_rooty()
+            y = base + self.widget.winfo_height() + 5
+        w, h = self.window.winfo_reqwidth(), self.window.winfo_reqheight()
+        x = max(root.winfo_rootx(), min(x, root.winfo_rootx() + root.winfo_width() - w))
+        if y + h > root.winfo_rooty() + root.winfo_height():
+            y = max(root.winfo_rooty(), base - h - 6)
+        self.window.geometry(f"+{x}+{y}")
+        self.window.deiconify()
 
     def hide(self, event=None):
         if self.timer is not None:
             try:
-                self.widget.after_cancel(self.timer)
+                self.widget._root().after_cancel(self.timer)
             except tk.TclError:
                 pass
             self.timer = None
@@ -238,45 +299,14 @@ class ProgressMeter(tk.Canvas):
     config = configure
 
 
-class FormatSwitch(tk.Canvas):
-    """Three immediate export choices, with the same quiet surface as buttons."""
-
+class FormatSwitch(SegmentedControl):
     def __init__(self, parent, variable, values, scale=1):
         self.variable = variable
         self.values = tuple(values)
-        self.scale = scale
-        self.disabled = False
-        self.hover = None
-        self.face = tkfont.Font(parent, font=("Microsoft YaHei UI", 10))
-        self.widths = [
-            max(int(62 * scale), self.face.measure(value) + int(24 * scale))
-            for value in self.values
-        ]
-        self.inset = max(3, int(3 * scale))
-        width = sum(self.widths) + self.inset * 2
-        super().__init__(
-            parent,
-            width=width,
-            height=int(36 * scale),
-            bg="#FFFFFF",
-            bd=0,
-            highlightthickness=0,
-            takefocus=True,
-            cursor="hand2",
-        )
-        self.trace = self.variable.trace_add("write", lambda *args: self.draw())
-        self.bind("<Configure>", lambda event: self.draw())
-        self.bind("<Button-1>", self.click)
-        self.bind("<Motion>", self.motion)
-        self.bind("<Leave>", lambda event: self.motion(None))
-        self.bind("<Left>", lambda event: self.step(-1))
-        self.bind("<Right>", lambda event: self.step(1))
-        self.bind("<Home>", lambda event: self.choose(0))
-        self.bind("<End>", lambda event: self.choose(len(self.values) - 1))
-        self.bind("<FocusIn>", lambda event: self.draw())
-        self.bind("<FocusOut>", lambda event: self.draw())
-        self.bind("<Destroy>", self.dispose)
-        self.draw()
+        super().__init__(parent, self.values, None, scale)
+        self.position_at(self.current())
+        self.trace = self.variable.trace_add("write", lambda *_: self.position_at(self.current()))
+        self.bind("<Destroy>", self.dispose, add="+")
 
     def current(self):
         try:
@@ -284,83 +314,21 @@ class FormatSwitch(tk.Canvas):
         except ValueError:
             return 0
 
-    def choose(self, index):
-        if self.disabled:
-            return "break"
+    def select(self, index):
         index = max(0, min(len(self.values) - 1, index))
-        if self.variable.get() != self.values[index]:
+        if not self.disabled and self.variable.get() != self.values[index]:
             self.variable.set(self.values[index])
             self.event_generate("<<FormatChanged>>")
         return "break"
 
+    choose = select
+
     def step(self, delta):
-        return self.choose(self.current() + delta)
-
-    def hit(self, x):
-        edge = self.inset
-        for index, width in enumerate(self.widths):
-            edge += width
-            if x < edge:
-                return index
-        return len(self.values) - 1
-
-    def click(self, event):
-        if not self.disabled:
-            self.focus_set()
-            self.choose(self.hit(event.x))
-        return "break"
-
-    def motion(self, event):
-        self.hover = self.hit(event.x) if event and not self.disabled else None
-        self.draw()
-
-    def state(self, states):
-        for state in states:
-            if state == "disabled":
-                self.disabled = True
-            elif state == "!disabled":
-                self.disabled = False
-        self.configure(takefocus=not self.disabled, cursor="arrow" if self.disabled else "hand2")
-        self.draw()
-
-    def draw(self):
-        self.delete("all")
-        height = int(self.cget("height"))
-        width = sum(self.widths) + 2 * self.inset
-        focused = self.focus_get() == self and not self.disabled
-        rounded(
-            self,
-            (1, 1, width - 1, height - 1),
-            int(10 * self.scale),
-            fill="#F0F1F5",
-            outline="#8BB7ED" if focused else "#F0F1F5",
-        )
-        left = self.inset
-        for index, (value, span) in enumerate(zip(self.values, self.widths)):
-            selected = index == self.current()
-            if selected or self.hover == index:
-                rounded(
-                    self,
-                    (left, self.inset, left + span, height - self.inset),
-                    int(8 * self.scale),
-                    fill="#F7F7F9" if self.disabled else "#FFFFFF" if selected else "#E8EBF0",
-                    outline="#E0E5ED" if selected and not self.disabled else "",
-                )
-            self.create_text(
-                left + span / 2,
-                height / 2,
-                text=value,
-                font=self.face,
-                fill="#A0A2AA" if self.disabled else "#2869BF" if selected else "#67778D",
-            )
-            left += span
+        return self.select(self.current() + delta)
 
     def dispose(self, event):
         if event.widget == self:
-            try:
-                self.variable.trace_remove("write", self.trace)
-            except tk.TclError:
-                pass
+            self.variable.trace_remove("write", self.trace)
 
 
 class QuietPanedWindow(tk.PanedWindow):
@@ -421,8 +389,10 @@ class QuietPanedWindow(tk.PanedWindow):
         height = self.divider.winfo_height()
         x = width / 2
         active = self.hover or self.drag_origin is not None
-        self.divider.create_line(x, 0, x, height, fill="#E7EBF1", width=1)
-        grip = int((44 if active else 30) * self.scale)
+        self.divider.create_line(x, 0, x, height, fill=style.LINE, width=1)
+        if not active:
+            return
+        grip = int(44 * self.scale)
         rounded(
             self.divider,
             (
@@ -511,7 +481,9 @@ class SmoothScrollCanvas(tk.Canvas):
         self._scroll_target = max(
             0, min(maximum, origin - float(event.delta) / 120 * 44 * self.scale)
         )
-        if self._scroll_timer is None:
+        if not style.motion_enabled():
+            self.yview_moveto(self._scroll_target / total)
+        elif self._scroll_timer is None:
             self._scroll_timer = self._timer_owner.after(12, self._animate_scroll)
         return "break"
 
