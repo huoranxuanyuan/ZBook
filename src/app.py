@@ -266,7 +266,7 @@ class ZBook:
         if hasattr(self, "start_button"):
             self.update_start()
 
-    def refresh_job(self, job):
+    def refresh_job(self, job, *, update_controls=True):
         if self.tree.exists(job.id):
             self.tree.item(
                 job.id,
@@ -274,7 +274,8 @@ class ZBook:
                 values=self.queue_values(job),
                 image=self.queue_thumbnail(job),
             )
-        self.update_start()
+        if update_controls:
+            self.update_start()
 
     def on_queue_click(self, event):
         if self.busy:
@@ -1328,7 +1329,7 @@ class ZBook:
                             job = next((j for j in self.jobs if j.id == result["id"]), None)
                             if job:
                                 job.selected = False
-                                self.refresh_job(job)
+                                self.refresh_job(job, update_controls=False)
                     done = sum(r["status"] == "完成" for r in report["results"])
                     self.status.set(
                         f'完成 {done} / {report["requested"]} 本'
@@ -1359,7 +1360,10 @@ class ZBook:
         if self.closing and not self.busy:
             self.finish_close()
             return
-        self.root.after(40 if not self.events.empty() else 100, self.pump)
+        # Preserve per-book paints, but drain a fast conversion's backlog
+        # without adding a 40 ms sleep for every already completed book.
+        busy_delay = 8 if self.operation == "convert" else 40
+        self.root.after(busy_delay if not self.events.empty() else 100, self.pump)
 
     def close(self):
         if self.closing:
