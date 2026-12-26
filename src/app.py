@@ -2291,6 +2291,14 @@ class ZBook:
         protected = [job.cover_path for job in self.jobs if job.cover_path] + [
             p for p in (self.report_path, self.progress_log) if p
         ]
+        # A queued book may still be a recovery copy from an earlier batch.
+        # Imports already canonicalize paths. Do not probe unrelated network shares.
+        protected.extend(
+            source
+            for job in self.jobs
+            for source in (job.path, *job.sources)
+            if source and Path(source).is_relative_to(ROOT)
+        )
         for window in self.cover_windows.values():
             try:
                 if window.winfo_exists():
