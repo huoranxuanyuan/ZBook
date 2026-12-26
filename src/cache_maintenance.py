@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Conservative cache retention with process leases and recoverable Windows cleanup."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import ctypes
 import hashlib
@@ -192,6 +192,26 @@ def _file_identity(info):
     if not all(isinstance(part, int) and part > 0 for part in stamp):
         raise OSError("文件身份或时间戳无法确认")
     return stamp
+
+
+@contextmanager
+def _history_read_guard(path, *, may_move):
+    """只在复核至回收交接期间限制写入。候选副本保留移动权限。"""
+    if os.name != "nt":
+        raise OSError("此平台无法确认历史文件的共享方式，保留副本")
+    try:
+        import _winapi
+    except ImportError as exc:
+        raise OSError("缺少 Windows 文件共享接口，保留副本") from exc
+    # FILE_SHARE_READ | (FILE_SHARE_DELETE if may_move else 0)
+    mode = 0x00000001 | (0x00000004 if may_move else 0)
+    handle = _winapi.CreateFile(
+        str(path), _winapi.GENERIC_READ, mode, 0, _winapi.OPEN_EXISTING, 0, 0
+    )
+    try:
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
 
 
 def _history_digest(path, proofs, stopping):
@@ -465,20 +485,31 @@ class CacheMaintenance:
                 sizes[path] = 0
         if not candidates or (self.stopping.is_set() and self.worker is threading.current_thread()):
             return 0
-        if proofs is not None:
-            for path, (stamp, _) in proofs.items():
+        with ExitStack() as held:
+            if proofs is not None:
+                removable = set(candidates)
+                # 原地覆写后也可能恢复原修改时间。仅重读本轮待处理的文件对。
+                for path, (stamp, expected) in proofs.items():
+                    if self.stopping.is_set():
+                        return 0
+                    held.enter_context(_history_read_guard(path, may_move=path in removable))
+                    fresh = {}
+                    observed = _history_digest(path, fresh, self.stopping)
+                    if fresh[path][0] != stamp or observed != expected:
+                        raise OSError("回收前内容或文件身份发生变化，保留历史副本")
+                for path, (stamp, _) in proofs.items():
+                    if self.stopping.is_set():
+                        return 0
+                    if _file_identity(path.stat()) != stamp:
+                        raise OSError("回收前文件发生变化，保留历史副本")
                 if self.stopping.is_set():
                     return 0
-                if _file_identity(path.stat()) != stamp:
-                    raise OSError("回收前文件发生变化，保留历史副本")
-            if self.stopping.is_set():
-                return 0
-        error = ""
-        try:
-            self.recycle(candidates)
-        except Exception as exc:
-            error = str(exc)
-            LOG.info("缓存清理稍后重试：%s", error)
+            error = ""
+            try:
+                self.recycle(candidates)
+            except Exception as exc:
+                error = str(exc)
+                LOG.info("缓存清理稍后重试：%s", error)
         count = 0
         for path in candidates:
             remaining = path.exists()
