@@ -2,7 +2,7 @@
 
 ZBook 是一款 Windows 桌面工具，可以把小说整理成带目录的电子书，也可以把多篇漫画合订成册。小说默认导出流式 **EPUB 3**，漫画使用固定版式 **EPUB 3**。旧设备可以选择 **MOBI**。
 
-**[下载 ZBook 1.0.1 · Windows x64 便携版](https://github.com/huoranxuanyuan/ZBook/releases/download/v1.0.1/ZBook-1.0.1-Windows-x64.zip)**　[更新说明与校验文件](https://github.com/huoranxuanyuan/ZBook/releases/tag/v1.0.1)
+**[下载 ZBook 1.0.2 · Windows x64 便携版](https://github.com/huoranxuanyuan/ZBook/releases/download/v1.0.2/ZBook-1.0.2-Windows-x64.zip)**　[更新说明与校验文件](https://github.com/huoranxuanyuan/ZBook/releases/tag/v1.0.2)
 
 在 64 位 Windows 10 或 11 上解压，双击 `ZBook.exe` 即可使用。导入书籍或漫画，在右下角选择格式，点击「开始转换」。成品默认保存在程序旁边，点左下角的「保存到」可以更换目录。同名文件会自动编号。
 

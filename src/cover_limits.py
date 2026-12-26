@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor as Executor
 from functools import wraps
 import requests
 
-AGENT = "huoranxuanyuan/ZBook/1.0.1 (https://github.com/huoranxuanyuan/ZBook)"
+AGENT = "huoranxuanyuan/ZBook/1.0.2 (https://github.com/huoranxuanyuan/ZBook)"
 _active = ContextVar("artwork", default=None)
 _lock = threading.Lock()
 _sites = {}

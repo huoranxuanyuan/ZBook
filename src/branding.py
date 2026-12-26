@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PIL import Image
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 TEST_BUILD = False
 VERSION_LABEL = VERSION + (" 测试版" if TEST_BUILD else "")
 APP_NAME = "ZBook 电子书转换器"

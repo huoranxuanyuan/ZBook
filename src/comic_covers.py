@@ -95,7 +95,7 @@ def search_bgm(q):
         book_query=q,
         budget=9,
         headers={
-            "User-Agent": "huoranxuanyuan/ZBook/1.0.1 (https://github.com/huoranxuanyuan/ZBook)"
+            "User-Agent": "huoranxuanyuan/ZBook/1.0.2 (https://github.com/huoranxuanyuan/ZBook)"
         },
     ).json()
     for item in data.get("data", []):

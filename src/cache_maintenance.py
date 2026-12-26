@@ -214,6 +214,31 @@ def _history_read_guard(path, *, may_move):
         _winapi.CloseHandle(handle)
 
 
+@contextmanager
+def _stage_history(paths, proofs, stopping):
+    """Isolate verified Windows copies from later reuse of their original names."""
+    staged = {}
+    try:
+        for original in paths:
+            if stopping.is_set():
+                raise InterruptedError("已停止回收历史副本")
+            # Windows rename never overwrites. A changed source must not reach the shell.
+            pending = original.with_name(f".ZBook回收中-{uuid.uuid4().hex}-{original.name}")
+            original.rename(pending)
+            staged[original] = pending
+            if _file_identity(pending.lstat()) != proofs[original][0]:
+                raise OSError("缓存副本在交接时被替换，停止回收")
+        yield list(staged.values())
+    finally:
+        for original, pending in staged.items():
+            try:
+                pending.rename(original)
+            except FileNotFoundError:
+                pass  # Already in the Recycle Bin.
+            except OSError:
+                LOG.warning("未能还原缓存副本，保留在 %s", pending, exc_info=True)
+
+
 def _history_digest(path, proofs, stopping):
     if stopping.is_set():
         raise InterruptedError("停止核验历史导出文件")
@@ -506,7 +531,12 @@ class CacheMaintenance:
                     return 0
             error = ""
             try:
-                self.recycle(candidates)
+                if proofs is not None and self.recycle is native_recycle and os.name == "nt":
+                    with _stage_history(candidates, proofs, self.stopping) as staged:
+                        if not self.stopping.is_set():
+                            self.recycle(staged)
+                else:
+                    self.recycle(candidates)
             except Exception as exc:
                 error = str(exc)
                 LOG.info("缓存清理稍后重试：%s", error)
