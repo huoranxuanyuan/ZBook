@@ -171,6 +171,7 @@ class CacheMaintenance:
         self.recycle = recycle or native_recycle
         self.closed = False
         self.worker = None
+        self.stopping = threading.Event()
         self.lease_path = self.leases / (self.token + ".lock")
         self.meta_path = self.leases / (self.token + ".json")
         with self.guard():
@@ -280,23 +281,35 @@ class CacheMaintenance:
             return False
 
     def _saved_outputs(self):
+        path = self.folder / "protected-outputs.json"
         try:
-            return set(
-                json.loads((self.folder / "protected-outputs.json").read_text(encoding="utf-8"))
-            )
-        except OSError, ValueError:
+            values = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return set()
+        if not isinstance(values, list) or not all(
+            isinstance(p, str) and Path(p).is_absolute() for p in values
+        ):
+            raise ValueError("成品保护记录异常，暂停回收")
+        return set(values)
 
     def remember_outputs(self, outputs):
-        values = self._saved_outputs()
-        for output in outputs:
-            path = Path(output).resolve()
+        # All callers hold the process guard. An unreadable index must never be
+        # overwritten with an empty set. Only publish a fully written replacement.
+        saved = self._saved_outputs()
+        added = set()
+        for output in dict.fromkeys(map(Path, outputs)):
+            if self.stopping.is_set():
+                raise InterruptedError("退出时暂停历史缓存处理")
+            path = output.resolve(strict=True)
             if path.is_relative_to(self.root / "archive") or path.is_relative_to(self.cover_dir):
-                values.add(str(path))
-        if values:
-            (self.folder / "protected-outputs.json").write_text(
-                json.dumps(sorted(values), ensure_ascii=False), encoding="utf-8"
+                added.add(str(path))
+        if added - saved:
+            target = self.folder / "protected-outputs.json"
+            pending = target.with_suffix(".pending")
+            pending.write_text(
+                json.dumps(sorted(saved | added), ensure_ascii=False), encoding="utf-8"
             )
+            pending.replace(target)
 
     def _record(self, path, size, reason, error=""):
         line = {
@@ -317,6 +330,8 @@ class CacheMaintenance:
             LOG.exception("无法保存缓存清理记录")
 
     def _recycle(self, paths, reason, protected=()):
+        if not paths:
+            return 0
         protected = [
             Path(p).resolve()
             for p in list(protected) + list(self._saved_outputs()) + self.protected
@@ -356,24 +371,104 @@ class CacheMaintenance:
             self._record(path, sizes[path], reason, (error or "文件仍被占用") if remaining else "")
         return count
 
+    @staticmethod
+    def _intermediates(work):
+        return [
+            p
+            for p in Path(work).iterdir()
+            if (
+                p.name in ("book.epub", "book.mobi", "encoder.epub")
+                or re.fullmatch(r"\.ZBook写入中-[0-9a-f]{32}\.tmp", p.name)
+            )
+            and p.is_file()
+        ]
+
     def cleanup_work(self, work, outputs=(), reason="转换中间文件"):
         try:
             with self.guard():
                 self.remember_outputs(outputs)
-                work = Path(work)
-                files = [
-                    p
-                    for p in work.iterdir()
-                    if p.is_file()
-                    and (
-                        p.name in ("book.epub", "book.mobi", "encoder.epub")
-                        or re.fullmatch(r"\.ZBook写入中-[0-9a-f]{32}\.tmp", p.name)
-                    )
-                ]
-                return self._recycle(files, reason, outputs)
+                # All eligible paths are local. Any output in a cleanup location
+                # is now in the durable protection index read by _recycle.
+                return self._recycle(self._intermediates(work), reason)
         except Exception:
             LOG.exception("转换缓存暂未清理，导出结果不受影响")
             return 0
+
+    def _sweep_run(self, run, resources):
+        # Only inspect output metadata after finding real local work. All jobs
+        # share a protection set: one job may export into a sibling's directory.
+        jobs = []
+        pending = {}
+        for job in run.iterdir():
+            if self.stopping.is_set():
+                return
+            if (
+                not re.fullmatch(r"[0-9a-f]{32}", job.name)
+                or not job.is_dir()
+                or not self.safe(job)
+            ):
+                continue
+            jobs.append(job)
+            files = self._intermediates(job)
+            if files:
+                pending[job] = files
+        if not pending:
+            return
+
+        outputs = set()
+        originals = set()
+
+        def collect(row):
+            if not isinstance(row, dict):
+                raise ValueError("无效的转换记录")
+            values = row.get("outputs", [])
+            if not isinstance(values, list) or not all(
+                isinstance(p, str) and Path(p).is_absolute() for p in values
+            ):
+                raise ValueError("无效的转换输出清单")
+            outputs.update(values)
+            if row.get("input"):
+                original = Path(row["input"])
+                if original.is_relative_to(self.root / "archive"):
+                    originals.add(original)
+
+        report = run / "report.json"
+        if report.exists():
+            report_data = json.loads(report.read_text(encoding="utf-8"))
+            if not isinstance(report_data, dict) or not isinstance(
+                report_data.get("results"), list
+            ):
+                raise ValueError("批次报告不完整")
+            for row in report_data["results"]:
+                collect(row)
+        eligible = []
+        for job in jobs:
+            if self.stopping.is_set():
+                return
+            result = job / "result.json"
+            row = json.loads(result.read_text(encoding="utf-8")) if result.exists() else {}
+            collect(row)
+            if job not in pending:
+                continue
+            if row.get("status") != "完成" or not row.get("outputs"):
+                # Interrupted conversions may be the only recoverable copy.
+                resources.append(job)
+                continue
+            if row.get("published_verified") is not True:
+                try:
+                    verify_published_files(job, row["outputs"])
+                except OSError:
+                    resources.append(job)
+                    continue
+            eligible.extend(pending[job])
+        if eligible and not self.stopping.is_set():
+            self.remember_outputs(outputs)
+            if not self.stopping.is_set():
+                self._recycle(eligible, "已结束或异常退出的转换缓存", [*resources, *originals])
+        if any(path.exists() for files in pending.values() for path in files):
+            # A failed recycle, source book or protected output needs its evidence
+            # even if the normal log retention period has already elapsed.
+            resources.append(run)
 
     def _legacy_active(self, live):
         if os.name != "nt":
@@ -412,6 +507,8 @@ class CacheMaintenance:
         preview = self.root / "archive" / "preview-cache"
         if preview.is_dir():
             for folder in preview.iterdir():
+                if self.stopping.is_set():
+                    return
                 if not folder.is_dir() or not re.fullmatch(r"[0-9a-f]{32}", folder.name):
                     continue
                 if any(
@@ -428,15 +525,18 @@ class CacheMaintenance:
                 ):
                     self._recycle([folder], "退出或异常退出的预览缓存", resources)
         runs = self.root / "archive" / "runs"
+        live_resources = tuple(resources)
         if runs.is_dir():
             for run in runs.iterdir():
+                if self.stopping.is_set():
+                    return
                 if (
                     not run.is_dir()
                     or not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}", run.name)
                     or not self.safe(run)
                 ):
                     continue
-                if any(run.resolve() == p or run.resolve().is_relative_to(p) for p in resources):
+                if any(run.is_relative_to(p) for p in live_resources):
                     continue
                 report = run / "report.json"
                 if (
@@ -446,69 +546,30 @@ class CacheMaintenance:
                     and now - run.stat().st_mtime < LEGACY_GRACE
                 ):
                     continue
-                outputs = []
-                valid = True
                 try:
-                    if report.exists():
-                        outputs = [
-                            p
-                            for row in json.loads(report.read_text(encoding="utf-8")).get(
-                                "results", []
-                            )
-                            for p in row.get("outputs", [])
-                        ]
-                    for job in run.iterdir():
-                        if (
-                            not job.is_dir()
-                            or not re.fullmatch(r"[0-9a-f]{32}", job.name)
-                            or not self.safe(job)
-                        ):
-                            continue
-                        result = job / "result.json"
-                        if result.exists():
-                            outputs.extend(
-                                json.loads(result.read_text(encoding="utf-8")).get("outputs", [])
-                            )
-                except OSError, ValueError:
-                    valid = False
-                if not valid:
-                    continue
-                self.remember_outputs(outputs)
-                for job in run.iterdir():
-                    if (
-                        not job.is_dir()
-                        or not re.fullmatch(r"[0-9a-f]{32}", job.name)
-                        or not self.safe(job)
-                    ):
-                        continue
-                    result = job / "result.json"
-                    try:
-                        row = (
-                            json.loads(result.read_text(encoding="utf-8"))
-                            if result.exists()
-                            else {}
-                        )
-                    except OSError, ValueError:
-                        continue
-                    if row.get("status") == "完成":
-                        if not row.get("published_verified"):
-                            try:
-                                verify_published_files(job, row.get("outputs", []))
-                            except OSError:
-                                continue
-                    elif row and now - result.stat().st_mtime < LOG_DAYS * DAY:
-                        continue
-                    self.cleanup_work(job, outputs, "已结束或异常退出的转换缓存")
+                    self._sweep_run(run, resources)
+                except OSError, ValueError, TypeError:
+                    # Keep retry metadata if a share or report is unavailable.
+                    resources.append(run)
+                    LOG.info("批次输出暂时无法核实，保留中间文件和日志")
+        if self.stopping.is_set():
+            return
         if not other:
             self._sweep_covers(now, resources)
-            self._sweep_browser(now, resources)
-            self._sweep_logs(now, resources)
+            if not self.stopping.is_set():
+                self._sweep_browser(now, resources)
+            if not self.stopping.is_set():
+                self._sweep_logs(now, resources)
         empty = []
         for name in ("runs", "cover-search", "outline"):
+            if self.stopping.is_set():
+                return
             base = self.root / "archive" / name
             if not base.is_dir():
                 continue
-            for folder in sorted(base.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+            for folder in base.rglob("*"):
+                if self.stopping.is_set():
+                    return
                 if (
                     folder.is_dir()
                     and re.fullmatch(
@@ -649,29 +710,33 @@ class CacheMaintenance:
             if not root.is_dir():
                 continue
             for p in root.rglob("*"):
-                if not p.is_file() or not self.safe(p):
-                    continue
+                if self.stopping.is_set():
+                    return
                 name = p.name
                 if name not in allowed and not re.fullmatch(
                     r"(?:application-\d{8}\.log|conversion-error-\d+\.log|cleanup-\d{8}\.jsonl)",
                     name,
                 ):
                     continue
-                if p.stat().st_mtime < cutoff:
+                if p.is_file() and p.stat().st_mtime < cutoff and self.safe(p):
                     candidates.append(p)
         self._recycle(candidates, "保留30天后的任务与错误日志", resources)
 
     def sweep(self):
+        started = time.monotonic()
         try:
             with self.guard():
-                self._sweep_locked()
+                if not self.stopping.is_set():
+                    self._sweep_locked()
         except Exception:
             LOG.exception("自动清理暂未完成，缓存已保留")
+        finally:
+            LOG.debug("空闲缓存维护 %.3f 秒", time.monotonic() - started)
 
     def start_sweep(self, protected=()):
-        self.protected = [Path(p).resolve() for p in protected if p]
-        if self.closed or self.worker is not None and self.worker.is_alive():
+        if self.stopping.is_set() or self.worker is not None and self.worker.is_alive():
             return
+        self.protected = [Path(p).resolve() for p in protected if p]
         self.worker = threading.Thread(
             target=self.sweep, name="zbook-cache-maintenance", daemon=True
         )
@@ -680,6 +745,8 @@ class CacheMaintenance:
     def finish(self):
         if self.closed:
             return
+        started = time.monotonic()
+        self.stopping.set()
         try:
             if self.worker is not None:
                 self.worker.join()
@@ -705,12 +772,20 @@ class CacheMaintenance:
                 _unlock(self.handle)
                 self.handle.close()
                 self.closed = True
-                self._sweep_locked()
+                # Normal shutdown owns only this lease and its preview files.
+                # Startup and scheduled idle maintenance handle earlier sessions.
+                self._recycle([self.lease_path, self.meta_path], "已结束任务的缓存锁")
+                if any(p.name == "browser-search" for p in self.resources):
+                    live, _, _ = self._live()
+                    if not live and not self._legacy_active(live):
+                        self._sweep_browser(self.clock(), [])
         except Exception:
             LOG.exception("退出清理未完成，将在下次启动补清")
             if not self.handle.closed:
                 self.handle.close()
             self.closed = True
+        finally:
+            LOG.debug("本次缓存收尾 %.3f 秒", time.monotonic() - started)
 
     def __del__(self):
         handle = getattr(self, "handle", None)
